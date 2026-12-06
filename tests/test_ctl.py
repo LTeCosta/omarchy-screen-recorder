@@ -547,15 +547,110 @@ class CtlTest(unittest.TestCase):
         self.assertEqual(signals.read_text(), "INT\n")
         self.assertTrue((self.trash / current.name).exists())
 
-    def test_discard_reports_a_trash_failure(self):
-        current = self.recording_file()
+    def fake_tool(self, name, body):
+        """Puts a wrapper for <name> first on PATH; the real tool is in /usr/bin or /bin."""
+        path = self.bin / name
+        path.write_text(f"#!/bin/sh\nPATH=/usr/bin:/bin\n{body}")
+        path.chmod(0o755)
+
+    def discard_without_gio(self, current, **env):
+        """Discards a recording of <current> while gio refuses to trash it."""
         child, pid, _signals = self.spawn("gpu-screen-recorder", self.gsr_args(current), ticks=4000)
         self.save_pid(pid)
-        result = self.ctl("discard", str(pid), "4000", FAKE_GIO_FAIL="1")
+        result = self.ctl("discard", str(pid), "4000", FAKE_GIO_FAIL="1", **env)
+        self.assertEqual(child.wait(timeout=5), 0, "the recording ends either way")
+        self.assertIn(f"gio trash -- {current}", self.commands())
+        return result
+
+    def assert_home_trashed(self, trash, original, name, content):
+        self.assertFalse(original.exists())
+        self.assertEqual((trash / "files" / name).read_bytes(), content)
+        info = (trash / "info" / f"{name}.trashinfo").read_text()
+        lines = info.splitlines()
+        self.assertEqual(lines[0], "[Trash Info]")
+        self.assertEqual(lines[1], "Path=" + "".join(
+            chr(b) if chr(b).isascii() and (chr(b).isalnum() or chr(b) in "/._~-") else f"%{b:02X}"
+            for b in os.fsencode(str(original))))
+        self.assertRegex(lines[2], r"^DeletionDate=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$")
+        self.assertEqual(len(lines), 3)
+        for path in (trash, trash / "files", trash / "info"):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700, path)
+
+    def test_discard_falls_back_to_the_home_trash(self):
+        current = self.recording_file(size=5000)
+        content = current.read_bytes()
+        result = self.discard_without_gio(current)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, f"{current}\n")
+        self.assert_home_trashed(self.home / ".local/share/Trash", current, current.name, content)
+        self.assertEqual(list(self.trash.iterdir()), [], "gio took nothing")
+
+    def test_home_trash_follows_xdg_data_home_and_never_replaces_a_name(self):
+        data = Path(self.tmp.name) / "data"
+        trash = data / "Trash"
+        (trash / "files").mkdir(parents=True, mode=0o700)
+        (trash / "info").mkdir(mode=0o700)
+        trash.chmod(0o700)
+        current = self.recording_file()
+        stem = current.name[: -len(".mp4")]
+        # A trashed file whose record is gone, and a record whose file is gone:
+        # each name stays taken.
+        (trash / "files" / current.name).write_text("older")
+        (trash / "info" / f"{stem}.2.mp4.trashinfo").write_text("[Trash Info]\nPath=/stray\n")
+        content = current.read_bytes()
+        result = self.discard_without_gio(current, XDG_DATA_HOME=str(data))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_home_trashed(trash, current, f"{stem}.3.mp4", content)
+        self.assertEqual((trash / "files" / current.name).read_text(), "older")
+        self.assertFalse((trash / "info" / f"{current.name}.trashinfo").exists())
+        self.assertEqual((trash / "info" / f"{stem}.2.mp4.trashinfo").read_text(), "[Trash Info]\nPath=/stray\n")
+        self.assertFalse((trash / "files" / f"{stem}.2.mp4").exists())
+        self.assertFalse((self.home / ".local/share/Trash").exists())
+
+    def test_home_trash_encodes_the_original_path(self):
+        self.videos = self.home / "My Videos %20 \u00e9"
+        self.videos.mkdir()
+        current = self.recording_file("screenrecording-a#b?\u2603.mp4")
+        content = current.read_bytes()
+        result = self.discard_without_gio(current, OMARCHY_SCREENRECORD_DIR=str(self.videos))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_home_trashed(self.home / ".local/share/Trash", current, current.name, content)
+        info = (self.home / ".local/share/Trash/info" / f"{current.name}.trashinfo").read_text()
+        self.assertIn("/My%20Videos%20%2520%20%C3%A9/screenrecording-a%23b%3F%E2%98%83.mp4\n", info)
+
+    def test_home_trash_copies_across_file_systems(self):
+        # A hard link fails across file systems; the file is then copied.
+        self.fake_tool("ln", 'echo "ln $*" >>"$FAKE_LOG"\nexit 1\n')
+        current = self.recording_file(size=70000)
+        content = current.read_bytes()
+        result = self.discard_without_gio(current)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(any(c.startswith("ln ") for c in self.commands()))
+        self.assert_home_trashed(self.home / ".local/share/Trash", current, current.name, content)
+
+    def test_home_trash_keeps_the_original_when_the_copy_falls_short(self):
+        self.fake_tool("ln", "exit 1\n")
+        # A copy that stops early, as on a full disk, yet reports success.
+        self.fake_tool("cp", 'for last; do :; done\nhead -c 100 "$4" >"$last"\n')
+        current = self.recording_file(size=70000)
+        content = current.read_bytes()
+        result = self.discard_without_gio(current)
         self.assertEqual(result.returncode, 4)
         self.assertEqual(result.stdout, "")
         self.assertIn("Trash", result.stderr)
-        self.assertEqual(child.wait(timeout=5), 0, "the recording still ends")
+        self.assertEqual(current.read_bytes(), content)
+        trash = self.home / ".local/share/Trash"
+        self.assertEqual(list((trash / "files").iterdir()), [])
+        self.assertEqual(list((trash / "info").iterdir()), [])
+
+    def test_discard_reports_when_no_trash_takes_the_file(self):
+        (self.home / ".local/share").mkdir(parents=True)
+        (self.home / ".local/share/Trash").write_text("not a directory")
+        current = self.recording_file()
+        result = self.discard_without_gio(current)
+        self.assertEqual(result.returncode, 4)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("Trash", result.stderr)
         self.assertTrue(current.exists())
 
     def test_discard_refuses_a_file_omarchy_did_not_name(self):

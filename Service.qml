@@ -96,6 +96,18 @@ Scope {
   // The recording a stop was sent for ("" during a start).
   property string stoppingKey: ""
   property bool acting: false
+  // A discard is running: it may copy the whole recording into the home
+  // trash, which takes minutes for a long one on a slow disk.
+  property bool discarding: false
+  // Whether this is the plugin's live service: the one registered in
+  // ServiceLink, the newest built. A reloaded plugin can build its new
+  // service before the old one is gone; only the live one answers IPC, runs
+  // commands, counts down or writes the state file.
+  property bool live: false
+  property var linkListener: null
+  // Omarchy's pid file as it read when the start was asked for, so a launch
+  // can tell that a recording began since.
+  property string startPidText: ""
   property bool pendingFullscreen: false
   // A start waiting for its checks: { fullscreen, status, webcamDone }, with
   // status null until a fresh read arrives.
@@ -117,6 +129,7 @@ Scope {
   // whose checks have not answered by launchCheckMs is dropped.
   readonly property int statusTimeoutMs: 5000
   readonly property int webcamTimeoutMs: 3000
+  readonly property int discardTimeoutMs: 1800000
   readonly property int launchCheckMs: 6000
 
   Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
@@ -155,6 +168,7 @@ Scope {
   // Omarchy start is under way is read only now and then, so launch()'s fresh
   // read decides those.
   function start(fullscreen) {
+    if (!live) return false
     if (status.ok && status.recording) {
       notice("service.alreadyRecording", [], true)
       return false
@@ -162,6 +176,7 @@ Scope {
     // omarchy-capture-screenrecording toggles: a second start while the
     // first is in its picker would cancel it.
     if (busy || countdownLeft > 0) return false
+    startPidText = readPidFile()
     if (options.countdown > 0) {
       pendingFullscreen = fullscreen === true
       countdownLeft = options.countdown
@@ -209,7 +224,14 @@ Scope {
   }
 
   function finishLaunch(request, next) {
+    if (!live) {
+      dropLaunch("")
+      return
+    }
     var refusal = Model.startRefusal(next)
+    // The read can miss a recording that began a moment ago (Omarchy rewrites
+    // its pid file); a pid file written since the request is one.
+    if (refusal === "" && Model.pidFileChanged(startPidText, readPidFile())) refusal = "service.alreadyRecording"
     if (refusal !== "") {
       dropLaunch(refusal)
       return
@@ -228,6 +250,7 @@ Scope {
       dropLaunch("")
       return true
     }
+    if (!live) return false
     if (!status.recording && !launching) return false
     if (stopping || acting) return false
     stopping = true
@@ -238,7 +261,7 @@ Scope {
   }
 
   function togglePause() {
-    if (!status.recording || busy) return false
+    if (!live || !status.recording || busy) return false
     if (!status.canPause) {
       notice("service.cannotPause", [], true)
       return false
@@ -262,10 +285,12 @@ Scope {
   }
 
   function discard() {
-    if (!status.recording || busy) return false
+    if (!live || !status.recording || busy) return false
     acting = true
-    ctl.begin([ctlPath, "discard", String(status.pid), String(status.startTicks)], function(code, _out) {
+    discarding = true
+    discardCmd.begin([ctlPath, "discard", String(status.pid), String(status.startTicks)], function(code, _out) {
       root.acting = false
+      root.discarding = false
       var outcome = Model.discardOutcome(code)
       // The pause bookkeeping follows the next status read: it is dropped
       // once the recording is gone, and kept when a refused or failed discard
@@ -287,6 +312,7 @@ Scope {
   }
 
   function setOption(name, value) {
+    if (!live) return false
     var next = { desktopAudio: options.desktopAudio, microphone: options.microphone, webcam: options.webcam, countdown: options.countdown }
     if (["desktopAudio", "microphone", "webcam", "countdown"].indexOf(name) < 0) return false
     next[name] = value
@@ -422,6 +448,20 @@ Scope {
     }
   }
 
+  // A newer service took over: this one stops counting down and drops a
+  // start it has not launched.
+  function linkChanged(next) {
+    live = next === root
+    if (live) return
+    countdownLeft = 0
+    if (pendingLaunch !== null) dropLaunch("")
+  }
+
+  function readPidFile() {
+    pidFile.reload()
+    return pidFile.text()
+  }
+
   function pidTick() {
     pidFile.reload()
     var text = pidFile.text()
@@ -435,6 +475,7 @@ Scope {
   }
 
   function clockTick() {
+    if (countdownLeft > 0 && !live) countdownLeft = 0
     if (countdownLeft > 0) {
       countdownLeft--
       if (countdownLeft === 0) {
@@ -447,6 +488,9 @@ Scope {
   }
 
   function saveState() {
+    // A superseded service would write back what it last held over what the
+    // live one, or an edit, put there.
+    if (!live) return
     if (!stateDirReady) {
       stateDirty = true
       return
@@ -459,6 +503,8 @@ Scope {
     var saved = Model.parseState(stateFile.text())
     options = saved.options
     pause = saved.pause
+    linkListener = function(next) { root.linkChanged(next) }
+    ServiceLink.subscribe(linkListener)
     ServiceLink.register(root)
     setup.begin(["mkdir", "-p", "-m", "0700", stateDir], function(code, _out) {
       // An existing directory keeps its mode through mkdir -p, so chmod follows.
@@ -470,7 +516,11 @@ Scope {
     checkWebcam()
     pidTick()
   }
-  Component.onDestruction: ServiceLink.unregister(root)
+  Component.onDestruction: {
+    live = false
+    ServiceLink.unsubscribe(linkListener)
+    ServiceLink.unregister(root)
+  }
 
   onOpenPanelsChanged: statusTimer.restart()
 
@@ -486,7 +536,7 @@ Scope {
   }
 
   ShellIpc {
-    enabled: root.ipcReady
+    enabled: root.ipcReady && root.live
     target: root.pluginId
     function start(): void { root.start(false) }
     function startFullscreen(): void { root.start(true) }
@@ -589,6 +639,9 @@ Scope {
   }
 
   Command { id: ctl; timeout: 30000 }
+  // Never cut short while it may be copying: a killed discard would leave the
+  // recording both in the trash and in place.
+  Command { id: discardCmd; timeout: root.discardTimeoutMs }
   Command { id: setup }
 
   FileView {

@@ -378,3 +378,23 @@ test("startRefusal says when Omarchy's start toggle must not run", () => {
     "service.webcamTimeout"])
     assert.ok(Model.messageFallback(key).length > 0, key)
 })
+
+test("an idle pause record is kept as it is", () => {
+  const idle = Model.emptyPause("")
+  assert.strictEqual(Model.pauseFor(idle, ""), idle, "an idle read changes nothing, so nothing is rewritten")
+  const odd = { key: "", paused: true, pausedSince: 5, pausedMs: 9 }
+  assert.deepStrictEqual(plain(Model.pauseFor(odd, "")), plain(Model.emptyPause("")))
+  assert.deepStrictEqual(plain(Model.pauseFor({ key: "", paused: false, pausedSince: 0, pausedMs: 4 }, "")), plain(Model.emptyPause("")))
+  const saved = Model.parseState(Model.serializeState(null, Model.emptyPause("")))
+  assert.strictEqual(Model.pauseFor(saved.pause, ""), saved.pause)
+})
+
+test("pidFileChanged tells a recording that began since a request", () => {
+  assert.strictEqual(Model.pidFileChanged("", "4242\n"), true)
+  assert.strictEqual(Model.pidFileChanged("4242\n", "5151\n"), true)
+  assert.strictEqual(Model.pidFileChanged("4242\n", "4242"), false, "the same pid")
+  assert.strictEqual(Model.pidFileChanged("4242", ""), false, "a pid file that went away")
+  assert.strictEqual(Model.pidFileChanged("", ""), false)
+  assert.strictEqual(Model.pidFileChanged(undefined, null), false)
+  assert.strictEqual(Model.pidFileChanged(null, " \n"), false)
+})

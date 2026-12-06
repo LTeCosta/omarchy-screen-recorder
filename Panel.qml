@@ -66,6 +66,13 @@ Panel {
     : (mode === "countdown" ? Commons.Color.accent : (mode === "paused" ? dim : foreground))
   // The clock in the language's digits, like every other number the panel shows.
   readonly property string clockText: localDigits(Model.clock(recordedMs))
+  // The figures after the bar glyph; none while idle and on a vertical bar.
+  // The bar always draws in Omarchy's monospace font (Style.font.family, the
+  // `monospace` alias), whose figures are all one width, so the clock never
+  // changes width as its digits tick; it widens only when it gains a place,
+  // at 10:00 and 1:00:00.
+  readonly property string barLabel: barVertical ? ""
+    : (mode === "countdown" ? Commons.I18n.formatNumber(countdownLeft) : (recording ? clockText : ""))
   // The audio a recording takes, or the start options would take: both, desktop, microphone or none.
   readonly property string audioKey: audioKeyOf(recording ? status.desktopAudio : options.desktopAudio,
     recording ? status.microphone : options.microphone)
@@ -378,17 +385,12 @@ Panel {
     onTriggered: root.discardArmed = false
   }
 
-  BarIconButton {
+  BarClockButton {
     id: button
     anchors.fill: parent
     bar: root.bar
     text: root.glyph
-    // On a vertical bar the glyph alone. The bar always draws in Omarchy's
-    // monospace font (Style.font.family, the `monospace` alias), whose figures
-    // are all one width, so the clock never changes width as its digits tick;
-    // it widens only when it gains a place, at 10:00 and 1:00:00.
-    labelText: root.barVertical ? ""
-      : (root.mode === "countdown" ? Commons.I18n.formatNumber(root.countdownLeft) : (root.recording ? root.clockText : ""))
+    labelText: root.barLabel
     tooltipText: root.tooltip()
     active: root.mode === "recording" || root.mode === "countdown"
     activeColor: root.mode === "countdown" ? Commons.Color.accent : root.urgent

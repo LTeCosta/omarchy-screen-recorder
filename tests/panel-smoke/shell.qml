@@ -326,6 +326,10 @@ ShellRoot {
       var clock = Model.clock(247000)
       root.check(p.mode === "recording" && root.barButton().labelText === clock && root.barButton().active,
         "the bar shows the clock " + clock + ", active (" + root.barButton().labelText + ")")
+      var button = root.barButton()
+      var clockLabel = root.find(button, function(item) { return item.text === clock && item.textFormat !== undefined }, 0)
+      root.check(clockLabel !== null && clockLabel.visible && clockLabel.x >= button.canvasSize - button.iconInset
+        && button.implicitWidth > button.slotSize, "the clock follows the glyph and widens the button")
       root.check(root.sameList(p.footerKeys, ["pause", "stop", "discard"]), "the footer offers Pause, Stop and Discard")
       root.check(p.tiles[0].value === clock && p.tiles[0].alert === true, "the TIME tile shows the clock in the alert colour")
       root.calls = []

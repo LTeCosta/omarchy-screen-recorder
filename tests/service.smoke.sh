@@ -138,7 +138,7 @@ output=$(cd "$tmp" && env -u HYPRLAND_INSTANCE_SIGNATURE -u WAYLAND_DISPLAY -u D
   XDG_CACHE_HOME="$tmp/home/.cache" XDG_DATA_HOME="$tmp/home/.local/share" \
   PATH="$tmp/bin:$PATH" FAKE_DIR="$tmp/fake" SMOKE_BIN="$tmp/bin" \
   QT_QPA_PLATFORM=offscreen NO_COLOR=1 \
-  timeout 150 qs -p "$config/shell.qml" 2>&1)
+  timeout 330 qs -p "$config/shell.qml" 2>&1)
 status=$?
 
 results=$(printf '%s\n' "$output" | sed 's/\x1b\[[0-9;]*m//g' | grep -o 'SMOKE .*' | sed 's/^SMOKE //')

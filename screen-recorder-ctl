@@ -15,14 +15,16 @@
 #       Toggle pause on that gpu-screen-recorder (SIGUSR2), if Omarchy made it.
 #   screen-recorder-ctl discard <pid> <start-ticks>
 #       End that recording without saving it, close the webcam overlay, let
-#       Omarchy clean up after it, and move the unfinished file to the Trash.
-#       Prints the trashed path.
+#       Omarchy clean up after it, and move the unfinished file to the Trash:
+#       through gio, or, where gio refuses (system internal mounts), into the
+#       home trash. Prints the path the file had.
 #
 # Exit status: 0 done; 1 no such recording (or not one Omarchy made, for
 # pause); 2 usage; 3 the recorder cannot pause (wf-recorder); 4 the recording
-# ended but its file could not be moved to the Trash; 5 discard refused
-# because the recording's file is unknown or not one Omarchy names; 6 discard
-# not attempted because Omarchy stayed busy starting or stopping a recording.
+# ended but neither gio nor the home trash took its file, which stays where it
+# is; 5 discard refused because the recording's file is unknown or not one
+# Omarchy names; 6 discard not attempted because Omarchy stayed busy starting
+# or stopping a recording.
 #
 # <pid> and <start-ticks> name one recorder process: a pid alone could have
 # been reused since the plugin last looked. Only a recorder owned by the
@@ -362,6 +364,78 @@ wait_gone() {
   done
 }
 
+# <path> percent-encoded for a .trashinfo Path= key: every byte other than
+# an unreserved character or "/" as %XX.
+url_encode() {
+  local LC_ALL=C text=$1 out="" char i
+  for ((i = 0; i < ${#text}; i++)); do
+    char=${text:i:1}
+    if [[ $char == [A-Za-z0-9/._~-] ]]; then
+      out+=$char
+    else
+      printf -v char '%%%02X' "'$char"
+      out+=$char
+    fi
+  done
+  printf '%s' "$out"
+}
+
+# Creates <dir> mode 0700 unless it exists; fails if it is not a directory.
+private_dir() {
+  [[ -d $1 && ! -L $1 ]] || mkdir -p -m 700 -- "$1" 2>/dev/null
+  [[ -d $1 && ! -L $1 ]]
+}
+
+# Moves <file> into the home trash as the freedesktop.org Trash specification
+# describes: $XDG_DATA_HOME/Trash/files/<name>, recorded first, exclusively,
+# in info/<name>.trashinfo. Across file systems the file is copied, the copy
+# checked by size, and only then the original removed. On failure nothing is
+# left in the trash and the file stays where it was.
+home_trash() {
+  local file=$1 data=${XDG_DATA_HOME:-$HOME/.local/share} trash name stem ext n info target date size copied
+  [[ $data == /* ]] || data=$HOME/.local/share
+  trash=$data/Trash
+  private_dir "$data" && private_dir "$trash" && private_dir "$trash/files" && private_dir "$trash/info" || return 1
+  name=${file##*/}
+  stem=${name%.*}
+  ext=${name#"$stem"}
+  date=$(date +%Y-%m-%dT%H:%M:%S) || return 1
+  for ((n = 1; n <= 1000; n++)); do
+    target=$name
+    ((n > 1)) && target=$stem.$n$ext
+    info=$trash/info/$target.trashinfo
+    [[ -e $trash/files/$target || -L $trash/files/$target ]] && continue
+    if (set -C && printf '[Trash Info]\nPath=%s\nDeletionDate=%s\n' "$(url_encode "$file")" "$date" >"$info") 2>/dev/null; then
+      break
+    fi
+    [[ -e $info || -L $info ]] || return 1
+  done
+  ((n <= 1000)) || return 1
+  target=$trash/files/$target
+
+  # The same file system: a hard link, which never replaces a file, then the
+  # original's removal. Otherwise a copy, checked before the original goes.
+  if ln -T -- "$file" "$target" 2>/dev/null; then
+    if rm -f -- "$file" 2>/dev/null && [[ ! -e $file ]]; then
+      return 0
+    fi
+    rm -f -- "$target" "$info"
+    return 1
+  fi
+  [[ -e $target || -L $target ]] && {
+    rm -f -- "$info"
+    return 1
+  }
+  size=$(stat -c %s -- "$file" 2>/dev/null) || size=""
+  if [[ $size =~ ^[0-9]+$ ]] && cp -T --preserve=mode,timestamps -- "$file" "$target" 2>/dev/null &&
+    copied=$(stat -c %s -- "$target" 2>/dev/null) && [[ $copied == "$size" ]] &&
+    rm -f -- "$file" 2>/dev/null && [[ ! -e $file ]]; then
+    return 0
+  fi
+  rm -f -- "$target" "$info"
+  return 1
+}
+
 cmd_discard() {
   local pid=$1 ticks=$2 backend name lock_fd="" had_pid_file=false
   backend=$(same_recorder "$pid" "$ticks") || {
@@ -412,7 +486,9 @@ cmd_discard() {
   omarchy-shell -q omarchy.indicators refresh >/dev/null 2>&1 </dev/null || true
 
   if [[ -f $REC_FILE && ! -L $REC_FILE ]]; then
-    if ! gio trash -- "$REC_FILE" >/dev/null 2>&1 </dev/null; then
+    # gio refuses some mounts ("Trashing on system internal mounts is not
+    # supported"); the home trash takes the file instead.
+    if ! gio trash -- "$REC_FILE" >/dev/null 2>&1 </dev/null && ! home_trash "$REC_FILE"; then
       echo "Could not move $REC_FILE to the Trash" >&2
       exit 4
     fi

@@ -186,7 +186,7 @@ ShellRoot {
   }
 
   Timer {
-    interval: 120000
+    interval: 300000
     running: true
     onTriggered: { root.check(false, "the run timed out"); console.log("SMOKE done " + root.failures); Qt.quit() }
   }
@@ -775,6 +775,90 @@ ShellRoot {
       }, 3000, "the panel's checks and the openers", function() {
         root.check(true, "a panel opening checks the webcam and the status once; the openers ran")
         root.next()
+      })
+    } },
+
+    { name: "a recording that starts while a start waits", run: function() {
+      var svc = root.service
+      var starts = root.countCalls("capture")
+      svc.notice("", [], false)
+      root.fakeFile("status-delay", "1", function() {
+        root.check(svc.start(false) === true, "the start waits for its read")
+        // A keybinding's recording writes Omarchy's pid file; the status the
+        // read returns still shows none (as in the moment Omarchy rewrites
+        // the pid file).
+        root.exec(["sh", "-c", "echo 8080 > \"$1\"", "sh", root.runtimeDir + "/omarchy-screenrecord-pid"], function() {
+          root.waitFor(function() { return !svc.busy && svc.messageKey !== "" }, 5000, "the start's answer", function() {
+            root.check(svc.messageKey === "service.alreadyRecording" && root.countCalls("capture") === starts,
+              "a pid file written since the request refuses the launch (" + svc.message + ")")
+            root.fakeFile("status-delay", "", function() { root.toIdle(root.next) })
+          })
+        })
+      })
+    } },
+
+    { name: "a discard that copies for longer than other commands may run", run: function() {
+      var svc = root.service
+      root.setStatus(["recording", "9393", "1", "1", "gpu-screen-recorder", "false"], function() {
+        svc.refresh()
+        root.waitFor(function() { return svc.status.recording }, 3000, "the recording", function() {
+          // Longer than the 30 s that pause and the other commands get.
+          root.fakeFile("discard-delay", "32", function() {
+            root.check(svc.discard() === true && svc.discarding && svc.busy, "the discard runs, shown as discarding")
+            root.sleep(31000, function() {
+              root.check(svc.discarding && svc.busy && svc.messageKey === "", "still discarding after 31 s, not cut short ("
+                + svc.message + ")")
+              root.waitFor(function() { return !svc.discarding }, 5000, "the discard to end", function() {
+                root.check(!svc.busy && svc.messageKey === "service.discarded" && !svc.messageIsError, "it ends as discarded ("
+                  + svc.message + ")")
+                root.fakeFile("discard-delay", "", function() { root.toIdle(root.next) })
+              })
+            })
+          })
+        })
+      })
+    } },
+
+    { name: "a reload that overlaps a start", run: function() {
+      var old = root.service
+      old.setOption("countdown", 0)
+      var edited = JSON.stringify({ options: { desktopAudio: true, microphone: false, webcam: false, countdown: 3 },
+        pause: { key: "", paused: false, pausedSince: 0, pausedMs: 0 } })
+      root.fakeFile("next-recording", "7070 1", function() {
+        // The options are edited in the state file, then the plugin reloads:
+        // the new service is built before the old one is gone.
+        root.exec(["sh", "-c", "printf '%s' \"$2\" > \"$1\"", "sh", root.stateDir + "/state.json", edited], function() {
+          var svc = root.newService()
+          root.service = svc
+          root.waitFor(function() { return svc.status.ok && svc.ipcReady && svc.stateDirReady }, 5000, "the new service", function() {
+            var starts = root.countCalls("capture")
+            root.check(svc.options.countdown === 3 && ServiceLink.current() === svc, "the new service is linked and reads the edited options")
+            root.check(root.handlers() === 1, "one enabled IPC handler during the overlap (" + root.handlers() + ")")
+            root.ipc("startFullscreen")
+            root.check(svc.mode === "countdown" && old.mode === "idle",
+              "IPC reaches only the new service (new " + svc.mode + ", old " + old.mode + ")")
+            root.check(old.start(true) === false && !old.busy && old.mode === "idle", "the superseded service starts nothing itself")
+            root.waitFor(function() { return svc.mode === "recording" }, 7000, "the counted-down start", function() {
+              // The old service sees the new recording too: its pause record
+              // changes, and it must not write what it holds (countdown 0).
+              old.refresh()
+              root.waitFor(function() { return old.status.recording }, 3000, "the old service's read", function() {
+                var saved = root.savedState()
+                root.check(saved && saved.options.countdown === 3 && saved.pause.key === "7070:1",
+                  "the superseded service leaves the state file to the live one (" + JSON.stringify(saved) + ")")
+                old.destroy()
+                root.sleep(3000, function() {
+                  var lines = root.callLines().filter(function(line) { return line.indexOf("capture") === 0 })
+                  root.check(root.countCalls("capture") === starts + 1 && lines[lines.length - 1] === "capture --fullscreen --with-desktop-audio",
+                    "exactly one start ran, nothing stopped it (" + JSON.stringify(lines.slice(starts)) + ")")
+                  root.check(svc.mode === "recording" && svc.recordingKey === "7070:1", "the recording runs on")
+                  svc.stop()
+                  root.waitFor(function() { return svc.mode === "idle" && !svc.busy }, 5000, "the stop", root.next)
+                })
+              })
+            })
+          })
+        })
       })
     } }
   ]

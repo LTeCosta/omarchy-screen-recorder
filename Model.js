@@ -165,7 +165,18 @@ function startedAt(receivedAt, elapsed) {
 // The pause bookkeeping that belongs to the recording `key`: what is kept
 // when it is the same recording, a fresh record otherwise.
 function pauseFor(pause, key) {
-  return pause && pause.key === key && key !== "" ? pause : emptyPause(key)
+  if (!pause || pause.key !== key) return emptyPause(key)
+  // No recording: only an empty record is kept as it is, so an idle status
+  // read neither changes nor rewrites anything.
+  return key !== "" || (!pause.paused && pause.pausedMs === 0) ? pause : emptyPause(key)
+}
+
+// Whether Omarchy's pid file names a recorder now that it did not name when a
+// start was asked for: a recording began since. A file that went away or
+// still holds the same pid is not one.
+function pidFileChanged(before, now) {
+  var current = String(now || "").trim()
+  return current !== "" && current !== String(before || "").trim()
 }
 
 // What a `screen-recorder-ctl pause` exit code means.

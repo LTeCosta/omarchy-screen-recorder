@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.ltecosta.screen-recorder",
+  "name": "Screen Recorder",
+  "version": "1.0.0",
+  "author": "Lucas Costa",
+  "license": "MIT",
+  "description": "Follow and control Omarchy's screen recording: a live timer in the bar, pause and resume, stop and save, discard, and start with saved audio, webcam and countdown options.",
+  "kinds": [
+    "bar-widget",
+    "service"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml",
+    "service": "Service.qml"
+  },
+  "barWidget": {
+    "displayName": "Screen Recorder",
+    "description": "Recording timer that excludes paused time; pause, stop, discard and start recordings with desktop audio, microphone, webcam and a countdown.",
+    "category": "Media",
+    "aliases": [
+      "screen recording",
+      "screenrecord",
+      "recorder"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "showWhenIdle": true
+    },
+    "schema": [
+      {
+        "key": "showWhenIdle",
+        "type": "boolean",
+        "label": "Show when not recording",
+        "defaultValue": true,
+        "description": "Keep the bar icon visible while idle, to start a recording from it. Off shows the widget only during a countdown or a recording."
+      }
+    ]
+  }
+}

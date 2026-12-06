@@ -10,18 +10,6 @@ fail() {
   failed=1
 }
 
-# Every Lua interpreter at version 5.4 or later, one per version, for plugins
-# that ship Lua code: the oldest supported runtime and the one Hyprland embeds.
-lua_bins=()
-lua_versions=" "
-for candidate in lua5.4 lua5.5 lua; do
-  command -v "$candidate" >/dev/null || continue
-  version=$("$candidate" -e 'local v = _VERSION:match("%d+%.%d+") if v and tonumber(v) >= 5.4 then io.write(v) end' 2>/dev/null)
-  [[ -n $version && $lua_versions != *" $version "* ]] || continue
-  lua_bins+=("$candidate")
-  lua_versions+="$version "
-done
-
 # qmllint parses every QML file; it exits non-zero on syntax errors only, since the
 # shell's qs.* imports cannot be resolved outside a running Omarchy shell.
 qmllint_bin=$(command -v qmllint qmllint6 /usr/lib/qt6/bin/qmllint 2>/dev/null | head -n 1)
@@ -44,22 +32,29 @@ else
   echo "   omarchy-plugin-validate not installed; manifest schema not checked"
 fi
 
+# The shell runs screen-recorder-ctl directly, so it must stay executable.
+[[ -x $dir/screen-recorder-ctl ]] || fail "screen-recorder-ctl is not executable"
+
+# Every shell script: bash syntax, then shellcheck where it is installed.
+shell_scripts=("$dir/screen-recorder-ctl" "$dir/scripts/check")
+for script in "$dir"/tests/*.sh "$dir"/tests/smoke/*.sh; do
+  [[ -f $script ]] && shell_scripts+=("$script")
+done
+for script in "${shell_scripts[@]}"; do
+  [[ -f $script ]] || continue
+  bash -n "$script" || fail "bash -n ${script#"$dir"/}"
+done
+if command -v shellcheck >/dev/null; then
+  shellcheck -x "${shell_scripts[@]}" || fail "shellcheck"
+else
+  echo "   shellcheck not installed; shell scripts only syntax-checked"
+fi
+
 if compgen -G "$dir/tests/*.test.js" >/dev/null; then
-  (cd "$dir" && node --test) || fail "node tests"
+  (cd "$dir" && node --test tests/*.test.js) || fail "node tests"
 fi
 if compgen -G "$dir/tests/test_*.py" >/dev/null; then
   (cd "$dir" && python3 -B -m unittest discover -s tests) || fail "python tests"
-fi
-if compgen -G "$dir/tests/*_test.lua" >/dev/null; then
-  if (( ${#lua_bins[@]} == 0 )); then
-    fail "Lua tests present but no Lua 5.4 or later interpreter found"
-  else
-    for lua_bin in "${lua_bins[@]}"; do
-      for test in "$dir"/tests/*_test.lua; do
-        (cd "$dir" && "$lua_bin" "tests/${test##*/}") || fail "${test##*/} ($lua_bin)"
-      done
-    done
-  fi
 fi
 
 # Smoke tests drive the plugin's QML in a headless Quickshell; each one skips

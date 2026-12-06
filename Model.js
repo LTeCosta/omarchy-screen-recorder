@@ -149,6 +149,66 @@ function isOmarchyRecording(path) {
   return RECORDING_FILE.test(fileName(path))
 }
 
+// The recorder's start in milliseconds since the epoch, from a status read at
+// `receivedAt` that says it has run `elapsed` seconds.
+function startedAt(receivedAt, elapsed) {
+  return receivedAt > 0 ? receivedAt - count(elapsed) * 1000 : 0
+}
+
+// The pause bookkeeping that belongs to the recording `key`: what is kept
+// when it is the same recording, a fresh record otherwise.
+function pauseFor(pause, key) {
+  return pause && pause.key === key && key !== "" ? pause : emptyPause(key)
+}
+
+// What a `screen-recorder-ctl pause` exit code means.
+function pauseOutcome(exitCode) {
+  if (exitCode === 0) return "toggled"
+  if (exitCode === 3) return "cannotPause"
+  if (exitCode === 1) return "gone"
+  return "failed"
+}
+
+// What a `screen-recorder-ctl discard` exit code means.
+function discardOutcome(exitCode) {
+  if (exitCode === 0) return "discarded"
+  if (exitCode === 4) return "trashFailed"
+  if (exitCode === 1) return "gone"
+  return "failed"
+}
+
+function webcamStep(step) {
+  return step === "smaller" || step === "larger" ? step : ""
+}
+
+// ${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/<id>; a relative
+// XDG_STATE_HOME is ignored, as the XDG spec says.
+function stateDirectory(xdgStateHome, home, id) {
+  var xdg = typeof xdgStateHome === "string" ? xdgStateHome : ""
+  var base = xdg.charAt(0) === "/" ? xdg : String(home || "") + "/.local/state"
+  return base.replace(/\/+$/, "") + "/omarchy/" + id
+}
+
+// Open panels, one entry per live widget: { instanceKey: opened }.
+function withPanel(panels, key, opened) {
+  var next = {}
+  for (var name in panels) next[name] = panels[name]
+  next[String(key)] = opened === true
+  return next
+}
+
+function withoutPanel(panels, key) {
+  var next = {}
+  for (var name in panels) if (name !== String(key)) next[name] = panels[name]
+  return next
+}
+
+function openPanelCount(panels) {
+  var total = 0
+  for (var name in panels) if (panels[name] === true) total++
+  return total
+}
+
 function defaultOptions() {
   return { desktopAudio: true, microphone: false, webcam: false, countdown: 0 }
 }

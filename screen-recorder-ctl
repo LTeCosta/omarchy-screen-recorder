@@ -7,51 +7,71 @@
 #       start time, length so far, output file and size, the audio it takes,
 #       the free space where it is written, and the newest saved recording.
 #   screen-recorder-ctl pause <pid> <start-ticks>
-#       Toggle pause on that gpu-screen-recorder (SIGUSR2). Exit 3 when the
-#       recorder is wf-recorder, which cannot pause.
+#       Toggle pause on that gpu-screen-recorder (SIGUSR2).
 #   screen-recorder-ctl discard <pid> <start-ticks>
 #       End that recording without saving it, close the webcam overlay, let
 #       Omarchy clean up after it, and move the unfinished file to the Trash.
 #       Prints the trashed path.
 #
+# Exit status: 0 done; 1 no such recording, or Omarchy is busy starting or
+# stopping one; 2 usage; 3 the recorder cannot pause (wf-recorder); 4 the
+# recording ended but its file could not be moved to the Trash; 5 discard
+# refused because the recording's file is unknown or not one Omarchy names.
+#
 # <pid> and <start-ticks> name one recorder process: a pid alone could have
 # been reused since the plugin last looked. Only a recorder owned by the
-# calling user is ever signalled.
+# calling user is ever signalled. Omarchy's runtime files are only read.
+#
+# SCREEN_RECORDER_PROC_ROOT replaces /proc, for tests.
 set -uo pipefail
 
 proc_root=${SCREEN_RECORDER_PROC_ROOT:-/proc}
 runtime_dir="${XDG_RUNTIME_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/omarchy}"
 pid_file="$runtime_dir/omarchy-screenrecord-pid"
+filename_file="$runtime_dir/omarchy-screenrecord-filename"
+lock_file="$runtime_dir/omarchy-screenrecord.lock"
 
 usage() {
   echo "Usage: screen-recorder-ctl status | pause <pid> <start-ticks> | discard <pid> <start-ticks>" >&2
   exit 2
 }
 
-# The recordings directory, resolved as omarchy-capture-screenrecording does,
-# but read from user-dirs.dirs rather than sourcing it.
+# The recordings directory, resolved as omarchy-capture-screenrecording does
+# (it sources ~/.config/user-dirs.dirs, then takes OMARCHY_SCREENRECORD_DIR,
+# XDG_VIDEOS_DIR, ~/Videos), but parsing the file rather than sourcing it.
 output_dir() {
-  local dir="" line
+  local value="" line found=false
   if [[ -n ${OMARCHY_SCREENRECORD_DIR:-} ]]; then
-    dir=$OMARCHY_SCREENRECORD_DIR
-  else
-    if [[ -r ${XDG_CONFIG_HOME:-$HOME/.config}/user-dirs.dirs ]]; then
-      line=$(grep -E '^XDG_VIDEOS_DIR=' "${XDG_CONFIG_HOME:-$HOME/.config}/user-dirs.dirs" | tail -n 1)
-      if [[ $line =~ ^XDG_VIDEOS_DIR=\"(.*)\"$ ]]; then
-        dir=${BASH_REMATCH[1]}
-        dir=${dir/#\$HOME/$HOME}
-      fi
-    fi
-    [[ -n $dir ]] || dir=${XDG_VIDEOS_DIR:-$HOME/Videos}
+    printf '%s' "$OMARCHY_SCREENRECORD_DIR"
+    return
   fi
-  printf '%s' "$dir"
+  if [[ -f $HOME/.config/user-dirs.dirs ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      [[ $line =~ ^[[:space:]]*XDG_VIDEOS_DIR=(.*)$ ]] || continue
+      value=${BASH_REMATCH[1]}
+      if [[ $value =~ ^\"(.*)\"[[:space:]]*$ ]]; then
+        value=${BASH_REMATCH[1]}
+      fi
+      # The file names $HOME literally; it is matched, not expanded.
+      # shellcheck disable=SC2016
+      case $value in
+      '$HOME' | '$HOME/'*) value=$HOME${value#'$HOME'} ;;
+      '${HOME}' | '${HOME}/'*) value=$HOME${value#'${HOME}'} ;;
+      esac
+      found=true
+    done <"$HOME/.config/user-dirs.dirs"
+  fi
+  $found || value=${XDG_VIDEOS_DIR:-}
+  printf '%s' "${value:-$HOME/Videos}"
 }
 
 valid_pid() {
-  [[ $1 =~ ^[1-9][0-9]{0,9}$ ]] && (( 10#$1 <= 4194304 ))
+  [[ $1 =~ ^[1-9][0-9]{0,9}$ ]] && ((10#$1 <= 4194304))
 }
 
 # The recorder's executable name, when <pid> is a recorder this user owns.
+# Linux truncates the command name to 15 characters and a process can rename
+# itself, so the executable path confirms it, as Omarchy's own check does.
 recorder_backend() {
   local pid=$1 exe comm
   valid_pid "$pid" || return 1
@@ -66,45 +86,59 @@ recorder_backend() {
 }
 
 # Field 22 of /proc/<pid>/stat: when the process started, in clock ticks
-# since boot. The command name before it may hold spaces and parentheses.
+# since boot. The command name before it may hold spaces and parentheses, so
+# the fields are counted from the last ") ".
 start_ticks() {
   local stat rest
-  stat=$(<"$proc_root/$1/stat") 2>/dev/null || return 1
-  rest=${stat##*) }
   local -a fields
+  { stat=$(<"$proc_root/$1/stat"); } 2>/dev/null || return 1
+  [[ $stat == *") "* ]] || return 1
+  rest=${stat##*) }
   read -r -a fields <<<"$rest"
   [[ ${fields[19]:-} =~ ^[0-9]+$ ]] || return 1
   printf '%s' "${fields[19]}"
 }
 
-# The recorder Omarchy saved the pid of, or else any recorder this user runs
-# (one started before Omarchy saved pids). Prints the pid.
+# The recorder Omarchy saved the pid of. A saved pid that is no longer a
+# recorder is a recording that ended without a stop: nothing records, and no
+# other recorder counts. Without a saved pid (a recording started before
+# Omarchy saved pids), any recorder this user runs counts, as for Omarchy's
+# own indicator. Prints the pid.
 find_recorder() {
   local pid file
-  if [[ -r $pid_file ]]; then
-    pid=$(<"$pid_file")
-    if recorder_backend "$pid" >/dev/null; then
-      printf '%s' "$pid"
-      return 0
-    fi
-    return 1
+  local -a comm_files
+  if [[ -e $pid_file ]]; then
+    { pid=$(<"$pid_file"); } 2>/dev/null || return 1
+    recorder_backend "$pid" >/dev/null || return 1
+    printf '%s' "$pid"
+    return 0
   fi
-  for file in "$proc_root"/[0-9]*/comm; do
-    [[ -e $file ]] || continue
+  shopt -s nullglob
+  comm_files=("$proc_root"/[0-9]*/comm)
+  shopt -u nullglob
+  ((${#comm_files[@]} > 0)) || return 1
+  while IFS= read -r file; do
     pid=${file#"$proc_root"/}
     pid=${pid%/comm}
     if recorder_backend "$pid" >/dev/null; then
       printf '%s' "$pid"
       return 0
     fi
-  done
+  done < <(grep -lE '^(gpu-screen-reco(rder)?|wf-recorder)$' "${comm_files[@]}" 2>/dev/null)
   return 1
+}
+
+# Whether Omarchy saved <pid> as the recorder it started.
+saved_pid_is() {
+  local saved
+  { saved=$(<"$pid_file"); } 2>/dev/null || return 1
+  [[ $saved == "$1" ]]
 }
 
 # Verifies <pid> <start-ticks> still name the same recorder; prints its backend.
 same_recorder() {
   local pid=$1 ticks=$2 backend current
-  [[ $ticks =~ ^[0-9]+$ ]] || return 1
+  [[ $ticks =~ ^[0-9]{1,20}$ ]] || return 1
   backend=$(recorder_backend "$pid") || return 1
   current=$(start_ticks "$pid") || return 1
   [[ $current == "$ticks" ]] || return 1
@@ -113,21 +147,30 @@ same_recorder() {
 
 file_size() {
   local size
-  size=$(stat -c %s -- "$1" 2>/dev/null) && [[ $size =~ ^[0-9]+$ ]] && printf '%s' "$size" || printf '0'
+  if size=$(stat -L -c %s -- "$1" 2>/dev/null) && [[ $size =~ ^[0-9]+$ ]]; then
+    printf '%s' "$size"
+  else
+    printf '0'
+  fi
 }
 
 free_bytes() {
   local avail
   avail=$(df -B1 --output=avail -- "$1" 2>/dev/null | tail -n 1 | tr -d ' ')
-  [[ $avail =~ ^[0-9]+$ ]] && printf '%s' "$avail" || printf '0'
+  if [[ $avail =~ ^[0-9]+$ ]]; then
+    printf '%s' "$avail"
+  else
+    printf '0'
+  fi
 }
 
-# The newest saved recording in the recordings directory.
+# The newest saved recording in the recordings directory, other than <skip>
+# (the one being recorded). The directory itself may be a symbolic link.
 last_recording() {
-  local dir=$1
+  local dir=$1 skip=${2:-}
   [[ -d $dir ]] || return 0
-  find "$dir" -maxdepth 1 -type f -name 'screenrecording-*.mp4' ! -name '*-processed.mp4' -printf '%T@\t%p\n' 2>/dev/null \
-    | sort -n | tail -n 1 | cut -f 2-
+  find -H "$dir" -maxdepth 1 -type f -name 'screenrecording-*.mp4' ! -name '*-processed.mp4' -printf '%T@\t%p\n' 2>/dev/null |
+    LC_ALL=C sort -n | cut -f 2- | { grep -vxF -- "${skip:-/}" || true; } | tail -n 1
 }
 
 webcam_overlay_running() {
@@ -135,16 +178,19 @@ webcam_overlay_running() {
 }
 
 # Reads a recorder's arguments: the output file and which audio it takes.
-# Sets REC_FILE, REC_DESKTOP and REC_MIC.
+# Sets REC_FILE, REC_DESKTOP and REC_MIC. FROM_PID_FILE says whether Omarchy
+# saved this recorder's pid, and so whether its saved file name applies.
+FROM_PID_FILE=false
 read_arguments() {
-  local pid=$1 backend=$2 previous="" arg
+  local pid=$1 backend=$2 previous="" arg device cwd
+  local -a args=()
   REC_FILE=""
   REC_DESKTOP=false
   REC_MIC=false
-  local -a args=()
-  mapfile -d '' -t args <"$proc_root/$pid/cmdline" 2>/dev/null || return 0
+  { mapfile -d '' -t args <"$proc_root/$pid/cmdline"; } 2>/dev/null || args=()
   for arg in "${args[@]}"; do
     if [[ $backend == "gpu-screen-recorder" ]]; then
+      # -o <file>; -a "default_output|default_input" (either, or both).
       case $previous in
       -o) REC_FILE=$arg ;;
       -a)
@@ -153,47 +199,63 @@ read_arguments() {
         ;;
       esac
     else
+      # -f <file>; --audio=<device>: the default sink's monitor (desktop), the
+      # default source (microphone), or Omarchy's null sink mixing both.
+      [[ $previous == "-f" ]] && REC_FILE=$arg
       case $arg in
-      -f) ;;
       --audio=*)
-        local device=${arg#--audio=}
+        device=${arg#--audio=}
         if [[ $device == "omarchy_screenrec.monitor" ]]; then
           REC_DESKTOP=true
           REC_MIC=true
         elif [[ $device == *.monitor ]]; then
           REC_DESKTOP=true
-        else
+        elif [[ -n $device ]]; then
           REC_MIC=true
         fi
         ;;
       esac
-      [[ $previous == "-f" ]] && REC_FILE=$arg
     fi
     previous=$arg
   done
-  [[ $REC_FILE == /* ]] || REC_FILE=""
+  # A relative name is relative to the recorder's working directory.
+  if [[ -n $REC_FILE && $REC_FILE != /* ]]; then
+    if cwd=$(readlink "$proc_root/$pid/cwd" 2>/dev/null) && [[ $cwd == /* ]]; then
+      REC_FILE=${cwd%/}/$REC_FILE
+    else
+      REC_FILE=""
+    fi
+  fi
+  # Omarchy also saves the name of the recording it started.
+  if [[ -z $REC_FILE ]] && $FROM_PID_FILE; then
+    { IFS= read -r REC_FILE <"$filename_file"; } 2>/dev/null || REC_FILE=""
+    [[ $REC_FILE == /* ]] || REC_FILE=""
+  fi
 }
 
 cmd_status() {
-  local dir pid backend ticks uptime tck elapsed bytes last last_bytes
+  local dir pid backend ticks uptime tck elapsed bytes last last_bytes free webcam=false
   dir=$(output_dir)
-  last=$(last_recording "$dir")
-  last_bytes=0
-  [[ -n $last ]] && last_bytes=$(file_size "$last")
+  free=$(free_bytes "$dir")
 
   if pid=$(find_recorder) && backend=$(recorder_backend "$pid") && ticks=$(start_ticks "$pid"); then
-    read -r uptime _ <"$proc_root/uptime" 2>/dev/null || uptime=0
-    tck=$(getconf CLK_TCK 2>/dev/null || echo 100)
+    saved_pid_is "$pid" && FROM_PID_FILE=true
+    { read -r uptime _ <"$proc_root/uptime"; } 2>/dev/null || uptime=0
+    [[ $uptime =~ ^[0-9]+(\.[0-9]+)?$ ]] || uptime=0
+    tck=$(getconf CLK_TCK 2>/dev/null) || tck=100
     [[ $tck =~ ^[1-9][0-9]*$ ]] || tck=100
-    elapsed=$(awk -v u="$uptime" -v t="$ticks" -v h="$tck" 'BEGIN { e = u - t / h; if (e < 0) e = 0; printf "%.3f", e }')
+    elapsed=$(LC_ALL=C awk -v u="$uptime" -v t="$ticks" -v h="$tck" 'BEGIN { e = u - t / h; if (e < 0) e = 0; printf "%.3f", e }')
+    [[ $elapsed =~ ^[0-9]+\.[0-9]+$ ]] || elapsed=0
     read_arguments "$pid" "$backend"
     bytes=0
     [[ -n $REC_FILE ]] && bytes=$(file_size "$REC_FILE")
-    local webcam=false
     webcam_overlay_running && webcam=true
+    last=$(last_recording "$dir" "$REC_FILE")
+    last_bytes=0
+    [[ -n $last ]] && last_bytes=$(file_size "$last")
     jq -cn \
       --argjson pid "$pid" --arg backend "$backend" --argjson startTicks "$ticks" --argjson elapsed "$elapsed" \
-      --arg file "$REC_FILE" --argjson bytes "$bytes" --arg outputDir "$dir" --argjson freeBytes "$(free_bytes "$dir")" \
+      --arg file "$REC_FILE" --argjson bytes "$bytes" --arg outputDir "$dir" --argjson freeBytes "$free" \
       --argjson desktopAudio "$REC_DESKTOP" --argjson microphone "$REC_MIC" --argjson webcam "$webcam" \
       --arg last "$last" --argjson lastBytes "$last_bytes" \
       '{recording: true, pid: $pid, backend: $backend, startTicks: $startTicks, elapsed: $elapsed,
@@ -201,49 +263,101 @@ cmd_status() {
         desktopAudio: $desktopAudio, microphone: $microphone, webcam: $webcam,
         last: $last, lastBytes: $lastBytes}'
   else
-    jq -cn --arg outputDir "$dir" --argjson freeBytes "$(free_bytes "$dir")" --arg last "$last" --argjson lastBytes "$last_bytes" \
+    last=$(last_recording "$dir")
+    last_bytes=0
+    [[ -n $last ]] && last_bytes=$(file_size "$last")
+    jq -cn --arg outputDir "$dir" --argjson freeBytes "$free" --arg last "$last" --argjson lastBytes "$last_bytes" \
       '{recording: false, outputDir: $outputDir, freeBytes: $freeBytes, last: $last, lastBytes: $lastBytes}'
   fi
 }
 
 cmd_pause() {
   local backend
-  backend=$(same_recorder "$1" "$2") || { echo "No such recording" >&2; exit 1; }
+  backend=$(same_recorder "$1" "$2") || {
+    echo "No such recording" >&2
+    exit 1
+  }
   if [[ $backend != "gpu-screen-recorder" ]]; then
     echo "$backend cannot pause" >&2
     exit 3
   fi
-  kill -USR2 "$1"
+  kill -USR2 "$1" 2>/dev/null || {
+    echo "No such recording" >&2
+    exit 1
+  }
 }
 
+# A process that has exited, or is a zombie, or is another process now.
 process_gone() {
-  local state
-  state=$(<"$proc_root/$1/stat") 2>/dev/null || return 0
-  state=${state##*) }
-  [[ ${state:0:1} == "Z" ]]
+  local stat
+  { stat=$(<"$proc_root/$1/stat"); } 2>/dev/null || return 0
+  stat=${stat##*) }
+  [[ ${stat:0:1} == "Z" ]] && return 0
+  [[ $(start_ticks "$1") == "$2" ]] || return 0
+  return 1
+}
+
+# Waits up to <tenths> of a second for <pid> <ticks> to be gone.
+wait_gone() {
+  local pid=$1 ticks=$2 tenths=$3 waited=0
+  while ! process_gone "$pid" "$ticks"; do
+    ((waited++ < tenths)) || return 1
+    sleep 0.1
+  done
 }
 
 cmd_discard() {
-  local pid=$1 backend waited=0
-  backend=$(same_recorder "$pid" "$2") || { echo "No such recording" >&2; exit 1; }
+  local pid=$1 ticks=$2 backend name lock_fd="" had_pid_file=false
+  backend=$(same_recorder "$pid" "$ticks") || {
+    echo "No such recording" >&2
+    exit 1
+  }
+  saved_pid_is "$pid" && FROM_PID_FILE=true
   read_arguments "$pid" "$backend"
-
-  kill -INT "$pid" 2>/dev/null
-  while ! process_gone "$pid" && (( waited++ < 50 )); do
-    sleep 0.1
-  done
-  if ! process_gone "$pid" && same_recorder "$pid" "$2" >/dev/null; then
-    kill -KILL "$pid" 2>/dev/null
+  name=${REC_FILE##*/}
+  if [[ -z $REC_FILE || $name != screenrecording-*.mp4 ]]; then
+    echo "Not an Omarchy recording; not discarded" >&2
+    exit 5
   fi
 
-  # Omarchy's stop finds its recorder gone and unloads any audio routing it
-  # set up for wf-recorder; it exits non-zero, having nothing to save.
-  omarchy-capture-screenrecording --stop-recording >/dev/null 2>&1 || true
-  pkill -u "$(id -u)" -f 'WebcamOverlay' 2>/dev/null || true
-  omarchy-shell -q omarchy.indicators refresh >/dev/null 2>&1 || true
+  # Hold Omarchy's lock while the recorder ends, so a stop from the bar or a
+  # keybinding cannot finalize and announce the file being discarded. The
+  # lock is opened read-only: its file belongs to Omarchy. When a start or
+  # stop holds it for more than 3 s, discard leaves the recording alone and
+  # exits 1.
+  if [[ -f $lock_file ]] && { exec {lock_fd}<"$lock_file"; } 2>/dev/null; then
+    if ! flock -w 3 "$lock_fd"; then
+      echo "Omarchy is starting or stopping a recording" >&2
+      exit 1
+    fi
+    if ! same_recorder "$pid" "$ticks" >/dev/null; then
+      echo "No such recording" >&2
+      exit 1
+    fi
+  fi
+  saved_pid_is "$pid" && had_pid_file=true
 
-  if [[ -n $REC_FILE && -f $REC_FILE ]]; then
-    if ! gio trash -- "$REC_FILE" 2>/dev/null; then
+  # SIGINT ends a recorder cleanly; one that ignores it for 5 s is killed,
+  # but only while the pid still names the same process.
+  kill -INT "$pid" 2>/dev/null
+  if ! wait_gone "$pid" "$ticks" 50 && same_recorder "$pid" "$ticks" >/dev/null; then
+    kill -KILL "$pid" 2>/dev/null
+    wait_gone "$pid" "$ticks" 10
+  fi
+  [[ -n $lock_fd ]] && exec {lock_fd}<&-
+
+  # Omarchy's stop finds its saved recorder gone, unloads any audio routing it
+  # set up for wf-recorder, and exits non-zero, having nothing to save. It
+  # runs only for a recording Omarchy saved the pid of: without one, it would
+  # stop any other recorder this user runs.
+  if $had_pid_file; then
+    omarchy-capture-screenrecording --stop-recording >/dev/null 2>&1 </dev/null || true
+  fi
+  pkill -u "$(id -u)" -f 'WebcamOverlay' >/dev/null 2>&1 || true
+  omarchy-shell -q omarchy.indicators refresh >/dev/null 2>&1 </dev/null || true
+
+  if [[ -f $REC_FILE && ! -L $REC_FILE ]]; then
+    if ! gio trash -- "$REC_FILE" >/dev/null 2>&1 </dev/null; then
       echo "Could not move $REC_FILE to the Trash" >&2
       exit 4
     fi
@@ -253,15 +367,15 @@ cmd_discard() {
 
 case ${1:-} in
 status)
-  (( $# == 1 )) || usage
+  (($# == 1)) || usage
   cmd_status
   ;;
 pause)
-  (( $# == 3 )) || usage
+  (($# == 3)) || usage
   cmd_pause "$2" "$3"
   ;;
 discard)
-  (( $# == 3 )) || usage
+  (($# == 3)) || usage
   cmd_discard "$2" "$3"
   ;;
 *)

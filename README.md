@@ -14,7 +14,7 @@ An [Omarchy](https://omarchy.org) bar widget and plugin service that follow and 
 - Omarchy with `omarchy-capture-screenrecording` (plus `omarchy-hw-webcam`, `omarchy-capture-webcam-resize`, `omarchy-notification-send`, `omaview`, and `uwsm-app` with `xdg-open` for webcam detection and resizing, notifications, playback, and opening the recordings folder).
 - `gpu-screen-recorder` for pause and resume (`wf-recorder` works for status, starting, stopping, and discarding, but cannot pause).
 - `jq` (JSON output in `screen-recorder-ctl`).
-- `gio` (GLib, used by discard to move unfinished recordings to the Trash).
+- `gio` (GLib, optional: tried first by discard to move unfinished recordings to the Trash; when `gio` refuses or is unavailable, discard falls back to the freedesktop.org home trash).
 - PipeWire (for toggling microphone mute while recording).
 
 ## Install
@@ -40,11 +40,11 @@ The plugin's service (`Service.qml`) runs once for every monitor's bar. Each mon
 | Mode | Bar appearance |
 |---|---|
 | Idle | Record-circle icon in the bar foreground color. Hidden completely when `showWhenIdle` is `false` (unless the panel is open). |
-| Countdown | Timer icon and remaining seconds in the accent color. |
-| Recording | Record icon and live clock (`M:SS`, or `H:MM:SS` from an hour on, excluding paused time, using the active language's digits) in the bar urgent color. |
-| Paused | Pause icon and frozen clock, dimmed. |
+| Countdown | Timer icon followed by remaining seconds in the accent color. |
+| Recording | Record icon followed by live clock (`M:SS`, or `H:MM:SS` from an hour on, excluding paused time, using the active language's digits) in the bar urgent color. |
+| Paused | Pause icon followed by frozen clock, dimmed. |
 
-On a vertical bar, only the icon is shown. The tooltip describes the current state and each mouse click:
+On a horizontal bar, `BarClockButton.qml` places the optically sized glyph before the countdown seconds or clock; on a vertical bar, only the icon is shown. The tooltip describes the current state and each mouse click:
 
 | Click | Idle | Countdown | Recording / Paused |
 |---|---|---|---|
@@ -61,7 +61,7 @@ Click the bar icon to open the keyboard panel. The hero shows the state icon, **
 - **Summary tiles**: **LAST** (size of the newest saved recording, or `—`), **FREE** (free space in the output directory), **AUDIO** (`Both`, `Desktop`, `Mic`, or `None`), and **DELAY** (`Off`, `3 s`, `5 s`, or `10 s`).
 - **START OPTIONS** (saved): switches for **Desktop audio** (on by default), **Microphone**, and **Webcam** (shown when `omarchy-hw-webcam` detects a camera; re-checked right before each start when enabled, and passed to Omarchy only while a camera is present), plus the **Countdown** stepper (`Off`, `3 s`, `5 s`, `10 s`).
 - **LAST RECORDING**: shows the newest saved `screenrecording-*.mp4` in the output directory (excluding `*-processed.mp4`), with buttons to play it (`omaview open`) and open the folder (`xdg-open`).
-- **Footer**: **Region** and **Full screen**. Starting a recording closes the panel first so it neither covers the region picker nor appears in the recording. A start (and the end of a countdown) is refused at once only while a recording is running (starts are also ignored while another action is busy or a countdown is active, and a countdown that finishes while busy is dropped with a notice). Whether another screen recorder is running or an Omarchy start is in progress is decided by a fresh status read at launch (including at the end of a countdown)—alongside a fresh webcam check when **Webcam** is enabled—refusing with a dedicated message if a recording is already running, an Omarchy start is in progress, another screen recorder is running, or the status cannot be read. A status read that runs past 5 s is killed and treated as failed, and a start whose checks do not answer within 6 s is dropped. A webcam check that runs past 3 s is killed and treated as no camera; the recording then starts without the webcam and shows a notice. After a launch, the service polls status every 2 s and stays busy until the recording appears or a status read begun more than 3 s after the launch shows no Omarchy start under way (up to 120 s).
+- **Footer**: **Region** and **Full screen**. Starting a recording closes the panel first so it neither covers the region picker nor appears in the recording. A start (and the end of a countdown) is refused at once only while a recording is running (starts are also ignored while another action is busy or a countdown is active, and a countdown that finishes while busy is dropped with a notice). Whether another screen recorder is running or an Omarchy start is in progress is decided by a fresh status read at launch (including at the end of a countdown)—alongside a fresh webcam check when **Webcam** is enabled—refusing with a dedicated message if a recording is already running, an Omarchy start is in progress, another screen recorder is running, or the status cannot be read. The service also captures Omarchy's PID file when a start is requested and re-reads it right before launching; if it now names a different PID, the launch is refused as already recording even when the status read returned idle. A status read that runs past 5 s is killed and treated as failed, and a start whose checks do not answer within 6 s is dropped. A webcam check that runs past 3 s is killed and treated as no camera; the recording then starts without the webcam and shows a notice. After a launch, the service polls status every 2 s and stays busy until the recording appears or a status read begun more than 3 s after the launch shows no Omarchy start under way (up to 120 s).
 
 ### Countdown
 
@@ -73,7 +73,7 @@ Click the bar icon to open the keyboard panel. The hero shows the state icon, **
 - **FILE** (header metadata names the active backend, `gpu-screen-recorder` or `wf-recorder`): current filename and open-folder button.
 - **AUDIO** (shown when the recording takes the microphone): **Microphone** switch toggling mute on the PipeWire source linked into the recorder's capture stream, falling back to the default PipeWire input (virtual default sources without `PwNode.audio` mute through `wpctl` via `UntypedInput`).
 - **WEBCAM** (shown while `WebcamOverlay` is running): **Overlay size** stepper calling `omarchy-capture-webcam-resize smaller|larger` (`h`/`Left` for smaller, `l`/`Right` or `Enter`/`Space` for larger).
-- **Footer**: **Pause** / **Resume** (dimmed and disabled with a tooltip under `wf-recorder`), **Stop & save**, and **Discard**. Discard asks twice: the first press turns the button into **Confirm discard** in urgent color for 4 s. If a discard is refused or Omarchy is busy, the recording and its pause state stay intact.
+- **Footer**: **Pause** / **Resume** (dimmed and disabled with a tooltip under `wf-recorder`), **Stop & save**, and **Discard**. Discard asks twice: the first press turns the button into **Confirm discard** in urgent color for 4 s. While a discard runs, the service sets `discarding` (and keeps `busy` true) for up to 30 minutes so a cross-filesystem home-trash copy of a long recording can finish. If a discard is refused or Omarchy is busy, the recording and its pause state stay intact.
 
 ### Keyboard
 
@@ -103,7 +103,7 @@ omarchy bar get io.github.ltecosta.screen-recorder showWhenIdle
 
 ## IPC and key bindings
 
-`Service.qml` registers the IPC target `io.github.ltecosta.screen-recorder` 150 ms after startup:
+`Service.qml` registers the IPC target `io.github.ltecosta.screen-recorder` 150 ms after startup and enables it only on the live (newest registered) service instance, so during a plugin reload only the new service answers IPC, counts down, launches, runs actions, or writes `state.json`:
 
 ```bash
 omarchy-shell io.github.ltecosta.screen-recorder start            # region recording (honors saved options and countdown)
@@ -142,11 +142,11 @@ The plugin stores its own state in:
 ${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/io.github.ltecosta.screen-recorder/state.json
 ```
 
-A relative `XDG_STATE_HOME` is ignored and falls back to `$HOME/.local/state`. The state directory is created with mode `0700` (and tightened to `0700` if it already exists), and `state.json` is written atomically. It holds the saved start options (`desktopAudio`, `microphone`, `webcam`, `countdown`) and the current recording's pause bookkeeping (`key` as `<pid>:<startTicks>`, `paused`, `pausedSince`, `pausedMs`) so a shell reload preserves both options and recorded duration. Pause bookkeeping belonging to any other recording key is dropped automatically.
+A relative `XDG_STATE_HOME` is ignored and falls back to `$HOME/.local/state`. The state directory is created with mode `0700` (and tightened to `0700` if it already exists), and `state.json` is written atomically only by the live (newest registered) service instance. It holds the saved start options (`desktopAudio`, `microphone`, `webcam`, `countdown`) and the current recording's pause bookkeeping (`key` as `<pid>:<startTicks>`, `paused`, `pausedSince`, `pausedMs`) so a shell reload preserves both options and recorded duration. Pause bookkeeping belonging to any other recording key is dropped automatically; idle status reads keep an already-empty pause record unchanged and do not rewrite `state.json`, so external edits to the file survive until the next option or pause-state change.
 
 Omarchy's own runtime files in `$XDG_RUNTIME_DIR` are read-only to the plugin and never written by it:
 
-- `omarchy-screenrecord-pid`: read every 2 s with a `FileView` so idle mode spawns no processes. `screen-recorder-ctl status` runs when this file changes, on actions, when the first panel opens, every 5 s while recording, every 2 s while recording with a panel open or while a launched start is under way, and every 1 s while stopping.
+- `omarchy-screenrecord-pid`: read every 2 s with a `FileView` so idle mode spawns no processes, and re-read right before launching a start so a launch is refused if a new PID appeared since the request. `screen-recorder-ctl status` runs when this file changes, on actions, when the first panel opens, every 5 s while recording, every 2 s while recording with a panel open or while a launched start is under way, and every 1 s while stopping.
 - `omarchy-screenrecord-filename`: fallback output path when the recorder's command line does not carry `-o`/`-f` and its PID matches `omarchy-screenrecord-pid`.
 - `omarchy-screenrecord-starting`: read only by `screen-recorder-ctl status` (confirming the PID is a live, non-zombie `omarchy-capture-screenrecording` process owned by the user) to report `starting`, so stale markers left by a killed start are ignored.
 - `omarchy-screenrecord.lock`: opened read-only with `flock` while discarding.
@@ -155,14 +155,14 @@ The recordings directory is resolved the same way as `omarchy-capture-screenreco
 
 ## Discard and `screen-recorder-ctl`
 
-Discarding ends an active recording without saving and moves the unfinished file to the Trash via `gio trash`, then shows a desktop notification ("Recording discarded; moved to the Trash") without naming the file. It enforces these safety limits:
+Discarding ends an active recording without saving and moves the unfinished file to the Trash—trying `gio trash` first and falling back to the freedesktop.org home trash when `gio` refuses or is unavailable—then shows a desktop notification ("Recording discarded; moved to the Trash") without naming the file. Because a cross-filesystem home-trash copy can take minutes for a long recording, `Service.qml` tracks the operation with `discarding` (keeping `busy` true) and allows it up to 30 minutes to complete. It enforces these safety limits:
 
 - **Omarchy recording scope**: `status` and `pause` follow only recordings Omarchy made—either Omarchy's PID file (`omarchy-screenrecord-pid`) names the PID, or the recorder's output file is named `screenrecording-*.mp4`. Any other `gpu-screen-recorder` or `wf-recorder` process owned by the user (such as a replay daemon or manual run) reads as not recording, sets `otherRecorder: true` (so the service refuses to start rather than letting Omarchy's toggle stop it), and is refused by `pause` (exit `1`).
 - **Process identity**: every `pause` and `discard` call takes both `<pid>` and `<start-ticks>` (field 22 of `/proc/<pid>/stat`) and checks that the process is owned by the calling user and confirmed as `gpu-screen-recorder` or `wf-recorder` via both `/proc/<pid>/comm` and `/proc/<pid>/exe`. A reused PID is never signaled.
 - **Omarchy filename guard**: `discard` refuses (exit `5`) without signaling anything unless the recording's file path is known and its filename matches `screenrecording-*.mp4`.
 - **Lock coordination**: if `$XDG_RUNTIME_DIR/omarchy-screenrecord.lock` exists, `discard` takes a read-only `flock` for up to 3 s and re-checks `<pid>` and `<start-ticks>` after acquiring it. If Omarchy is busy starting or stopping for more than 3 s, `discard` leaves the recording untouched and exits `6`.
 - **Clean shutdown and fallback**: `discard` sends `SIGINT`, waits up to 5 s, and sends `SIGKILL` only if `<pid>` and `<start-ticks>` still match the same recorder. It then runs `omarchy-capture-screenrecording --stop-recording` only when `omarchy-screenrecord-pid` named that PID (avoiding stopping any other recorder), closes any `WebcamOverlay` owned by the user, and refreshes `omarchy.indicators`.
-- **Trash handling**: only a regular file (never a symlink) is passed to `gio trash`. If `gio trash` fails, the file stays in place and `discard` exits `4`.
+- **Trash handling**: only a regular file (never a symlink) is moved to the Trash. `discard` tries `gio trash` first; if that fails (for example on system internal mounts where `gio` refuses, or when `gio` is unavailable), it moves the file into the home trash (`${XDG_DATA_HOME:-$HOME/.local/share}/Trash`, ignoring a relative `XDG_DATA_HOME`) following the freedesktop.org Trash specification: creating `Trash/`, `files/`, and `info/` with mode `0700` (failing if any is a symlink or non-directory), choosing a unique name across both `files/` and `info/` (up to 1000 candidates), writing `info/<name>.trashinfo` first and exclusively with a percent-encoded absolute `Path=` and local `DeletionDate=`, and hard-linking on the same filesystem (`ln -T`) or copying with preserved mode and timestamps and verifying the byte size across filesystems before removing the original. On any failure, partial trash entries are removed, the original file stays in place, and `discard` exits `4`.
 
 ### Helper CLI
 
@@ -178,11 +178,11 @@ Discarding ends an active recording without saving and moves the unfinished file
 
 | Exit code | Meaning |
 |---|---|
-| `0` | Success (`discard` prints the trashed path, or nothing if the file was already gone) |
+| `0` | Success (`discard` prints the trashed file's original path, or nothing if the file was already gone) |
 | `1` | No such recording (bad arguments or PID/start-ticks no longer match), or for `pause`, the recorder was not made by Omarchy |
 | `2` | Usage error |
 | `3` | `pause` refused because the recorder is `wf-recorder` |
-| `4` | `discard` ended the recording, but `gio trash` failed (file stays on disk) |
+| `4` | `discard` ended the recording, but neither `gio trash` nor the home-trash fallback could move its file (file stays on disk) |
 | `5` | `discard` refused because the file is unknown or not named `screenrecording-*.mp4` (nothing signaled) |
 | `6` | `discard` not attempted because Omarchy stayed busy starting or stopping a recording for more than 3 s (nothing signaled) |
 

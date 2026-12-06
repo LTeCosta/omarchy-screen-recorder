@@ -380,9 +380,13 @@ url_encode() {
   printf '%s' "$out"
 }
 
-# Creates <dir> mode 0700 unless it exists; fails if it is not a directory.
+# Creates <dir> mode 0700 unless it exists, with any missing parents at the
+# default mode; fails if it is not a directory.
 private_dir() {
-  [[ -d $1 && ! -L $1 ]] || mkdir -p -m 700 -- "$1" 2>/dev/null
+  if [[ ! -d $1 || -L $1 ]]; then
+    mkdir -p -- "$(dirname -- "$1")" 2>/dev/null
+    mkdir -m 700 -- "$1" 2>/dev/null
+  fi
   [[ -d $1 && ! -L $1 ]]
 }
 

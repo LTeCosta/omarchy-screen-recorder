@@ -41,33 +41,40 @@ ln -s "$kit/Ui" "$config/Ui"
 
 # set-status idle | recording <pid> <start-ticks> <elapsed> <backend> <webcam>:
 # the JSON the fake screen-recorder-ctl prints, and Omarchy's pid file.
+# OTHER=true / STARTING=true set otherRecorder / starting; NOPID=1 leaves the
+# pid file alone, so only a fresh status read sees the change.
 cat > "$tmp/bin/set-status" <<'SCRIPT'
 #!/usr/bin/env bash
 set -e
 fake=${FAKE_DIR:?}
-idle='"outputDir": "/videos", "freeBytes": 5000000000, "last": "/videos/screenrecording-old.mp4", "lastBytes": 2000000'
+idle="\"outputDir\": \"/videos\", \"freeBytes\": 5000000000, \"last\": \"/videos/screenrecording-old.mp4\", \"lastBytes\": 2000000"
+idle+=", \"otherRecorder\": ${OTHER:-false}, \"starting\": ${STARTING:-false}"
 if [[ $1 == recording ]]; then
   printf '{"recording": true, "pid": %s, "backend": "%s", "startTicks": %s, "elapsed": %s, "file": "/videos/screenrecording-new.mp4", "bytes": 3000000, "desktopAudio": true, "microphone": true, "webcam": %s, %s}\n' \
     "$2" "$5" "$3" "$4" "$6" "$idle" > "$fake/status.tmp"
   mv -f "$fake/status.tmp" "$fake/status.json"
-  echo "$2" > "$XDG_RUNTIME_DIR/omarchy-screenrecord-pid"
+  [[ -n ${NOPID:-} ]] || echo "$2" > "$XDG_RUNTIME_DIR/omarchy-screenrecord-pid"
 else
   printf '{"recording": false, %s}\n' "$idle" > "$fake/status.tmp"
   mv -f "$fake/status.tmp" "$fake/status.json"
-  rm -f "$XDG_RUNTIME_DIR/omarchy-screenrecord-pid"
+  [[ -n ${NOPID:-} ]] || rm -f "$XDG_RUNTIME_DIR/omarchy-screenrecord-pid"
 fi
 SCRIPT
 
 # The fake screen-recorder-ctl: pause and discard answer with the exit code
 # in pause-code / discard-code (0 by default); only a discard that ends the
 # recording (0, or 4 when the Trash failed) leaves it idle. status fails
-# while status-fail exists.
+# while status-fail exists. status-delay and discard-delay hold seconds to
+# wait first; the wait is the read builtin on a FIFO nobody writes, so the
+# process the service kills is the one that holds its output.
 cat > "$config/screen-recorder-ctl" <<'SCRIPT'
 #!/usr/bin/env bash
 fake=${FAKE_DIR:?}
 printf 'ctl %s\n' "$*" >> "$fake/calls"
+hold() { [[ -e $fake/$1 ]] && read -r -t "$(cat "$fake/$1")" _ <> "$fake/fifo"; }
 case $1 in
 status)
+  hold status-delay
   [[ -e $fake/status-fail ]] && exit 1
   cat "$fake/status.json"
   ;;
@@ -75,6 +82,7 @@ pause) exit "$(cat "$fake/pause-code" 2>/dev/null || echo 0)" ;;
 discard)
   code=$(cat "$fake/discard-code" 2>/dev/null || echo 0)
   [[ $code == 0 || $code == 4 ]] && set-status idle
+  hold discard-delay
   [[ $code == 0 ]] && echo /videos/screenrecording-new.mp4
   exit "$code"
   ;;
@@ -88,7 +96,10 @@ cat > "$tmp/bin/omarchy-capture-screenrecording" <<'SCRIPT'
 #!/usr/bin/env bash
 fake=${FAKE_DIR:?}
 printf 'capture %s\n' "$*" >> "$fake/calls"
-if [[ " $* " == *" --stop-recording "* ]]; then
+if [[ " $* " == *" --stop-recording "* && -e $fake/stop-loses ]]; then
+  # The stop lost the lock to a start, which goes on to record.
+  set-status recording 6262 1 0.1 gpu-screen-recorder false
+elif [[ " $* " == *" --stop-recording "* ]]; then
   set-status idle
 else
   sleep 0.3
@@ -109,6 +120,7 @@ SCRIPT
 chmod 755 "$tmp/bin"/* "$config/screen-recorder-ctl"
 : > "$tmp/fake/calls"
 touch "$tmp/fake/webcam"
+mkfifo "$tmp/fake/fifo"
 PATH="$tmp/bin:$PATH" FAKE_DIR="$tmp/fake" XDG_RUNTIME_DIR="$tmp/run" "$tmp/bin/set-status" idle || exit 1
 
 output=$(cd "$tmp" && env -u HYPRLAND_INSTANCE_SIGNATURE -u WAYLAND_DISPLAY -u DISPLAY -u QT_QPA_PLATFORMTHEME -u QT_IM_MODULE \

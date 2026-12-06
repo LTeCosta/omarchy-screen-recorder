@@ -93,6 +93,8 @@
   "service.omarchyBusy": "Omarchy is busy starting or stopping a recording; try again",
   "service.statusFailed": "Could not read the recording status; try again",
   "service.startDropped": "The recording did not start because another action was still running",
+  "service.otherRecorder": "Another screen recorder is running; starting would stop it",
+  "service.omarchyStarting": "Omarchy is already starting a recording",
 
   "preview.error": "Could not start the recording"
 }

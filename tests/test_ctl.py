@@ -29,9 +29,10 @@ FAKEPROC = Path(__file__).resolve().parent / "fakeproc.py"
 HZ = os.sysconf("SC_CLK_TCK")
 STATUS_KEYS = {
     "recording", "pid", "backend", "startTicks", "elapsed", "file", "bytes", "outputDir",
-    "freeBytes", "desktopAudio", "microphone", "webcam", "last", "lastBytes",
+    "freeBytes", "desktopAudio", "microphone", "webcam", "last", "lastBytes", "starting", "otherRecorder",
 }
-IDLE_KEYS = {"recording", "outputDir", "freeBytes", "last", "lastBytes"}
+IDLE_KEYS = {"recording", "outputDir", "freeBytes", "last", "lastBytes", "starting", "otherRecorder"}
+OMARCHY_START = ["/bin/bash", "/usr/bin/omarchy-capture-screenrecording", "--with-desktop-audio"]
 
 FAKE_COMMANDS = {
     "omarchy-capture-screenrecording": 'echo "omarchy-capture-screenrecording $*" >>"$FAKE_LOG"\nexit 1\n',
@@ -274,6 +275,90 @@ class CtlTest(unittest.TestCase):
         self.assertIs(data["recording"], True)
         self.assertEqual(data["pid"], 5555)
         self.assertEqual(data["file"], str(current))
+
+    def replay_daemon(self, pid=200):
+        fakeproc.write_recorder(self.proc, pid, "gpu-screen-recorder", 6,
+                                ["-w", "screen", "-c", "mp4", "-r", "60", "-o", str(self.home / "Replays")])
+
+    def test_other_recorder_is_reported_while_idle(self):
+        data = self.status()
+        self.assertIs(data["otherRecorder"], False)
+        self.replay_daemon()
+        data = self.status()
+        self.assertEqual(set(data), IDLE_KEYS)
+        self.assertEqual((data["recording"], data["otherRecorder"]), (False, True))
+        # A stale saved pid hides no foreign recorder either.
+        self.save_pid(4242)
+        data = self.status()
+        self.assertEqual((data["recording"], data["otherRecorder"]), (False, True))
+
+    def test_other_recorder_is_reported_beside_an_omarchy_recording(self):
+        current = self.recording_file()
+        fakeproc.write_recorder(self.proc, 4242, "gpu-screen-recorder", 10, self.gsr_args(current))
+        self.save_pid(4242)
+        data = self.status()
+        self.assertEqual(set(data), STATUS_KEYS)
+        self.assertEqual((data["recording"], data["otherRecorder"]), (True, False))
+        self.replay_daemon(pid=9000)
+        data = self.status()
+        self.assertEqual((data["recording"], data["pid"], data["otherRecorder"]), (True, 4242, True))
+        # Without the saved pid, the Omarchy-named recorder is still the recording.
+        (self.run_dir / "omarchy-screenrecord-pid").unlink()
+        data = self.status()
+        self.assertEqual((data["recording"], data["pid"], data["otherRecorder"]), (True, 4242, True))
+
+    def test_other_recorder_needs_a_real_recorder_of_this_user(self):
+        fakeproc.write_entry(self.proc, 200, "gpu-screen-reco", "/usr/bin/gpu-screen-recorder-gtk", 6,
+                             ["gpu-screen-recorder-gtk"])
+        fakeproc.write_entry(self.proc, 201, "bash", "/usr/bin/bash", 6, ["bash"])
+        if os.geteuid() != 0:
+            (self.proc / "202").symlink_to("/")
+        self.assertIs(self.status()["otherRecorder"], False)
+
+    def write_start_marker(self, pid):
+        (self.run_dir / "omarchy-screenrecord-starting").write_text(f"{pid}\n")
+
+    def test_starting_while_omarchy_start_runs(self):
+        self.assertIs(self.status()["starting"], False)
+        fakeproc.write_entry(self.proc, 3100, "omarchy-capture", "/usr/bin/bash", 50, OMARCHY_START)
+        self.write_start_marker(3100)
+        data = self.status()
+        self.assertEqual(set(data), IDLE_KEYS)
+        self.assertIs(data["starting"], True)
+        # Also reported beside a recording, for example an older one.
+        current = self.recording_file()
+        fakeproc.write_recorder(self.proc, 4242, "gpu-screen-recorder", 10, self.gsr_args(current))
+        self.save_pid(4242)
+        data = self.status()
+        self.assertEqual((data["recording"], data["starting"]), (True, True))
+
+    def test_starting_ignores_stale_or_foreign_markers(self):
+        cases = {
+            "the start is gone": ("3100", None),
+            "its pid is another program now": ("3100", ["/usr/bin/vim", "notes.txt"]),
+            "its pid is a zombie": ("3100", "zombie"),
+            "garbage": ("abc", None),
+            "empty": ("", None),
+            "pid zero": ("0", None),
+        }
+        for name, (marker, process) in cases.items():
+            with self.subTest(name):
+                entry = self.proc / "3100"
+                if entry.exists():
+                    for child in entry.iterdir():
+                        child.unlink()
+                    entry.rmdir()
+                if process == "zombie":
+                    fakeproc.write_entry(self.proc, 3100, "omarchy-capture", "/usr/bin/bash", 50, OMARCHY_START,
+                                         state="Z")
+                elif process:
+                    fakeproc.write_entry(self.proc, 3100, "vim", "/usr/bin/vim", 50, process)
+                (self.run_dir / "omarchy-screenrecord-starting").write_text(marker)
+                self.assertIs(self.status()["starting"], False)
+        if os.geteuid() != 0:
+            (self.proc / "3200").symlink_to("/")
+            self.write_start_marker(3200)
+            self.assertIs(self.status()["starting"], False)
 
     def test_a_saved_pid_counts_whatever_its_file_is_named(self):
         fakeproc.write_recorder(self.proc, 4242, "gpu-screen-recorder", 10, ["-w", "portal", "-o", "/srv/x.mp4"])

@@ -8,7 +8,9 @@
 #       the free space where it is written, and the newest saved recording.
 #       Only a recording Omarchy made counts: Omarchy saved its pid, or its
 #       file is named screenrecording-*.mp4. Any other gpu-screen-recorder or
-#       wf-recorder (a replay daemon, a manual run) reads as not recording.
+#       wf-recorder (a replay daemon, a manual run) reads as not recording,
+#       and sets otherRecorder. starting says Omarchy's own start is under
+#       way (in its region picker, or waiting on its recorder).
 #   screen-recorder-ctl pause <pid> <start-ticks>
 #       Toggle pause on that gpu-screen-recorder (SIGUSR2), if Omarchy made it.
 #   screen-recorder-ctl discard <pid> <start-ticks>
@@ -34,6 +36,7 @@ runtime_dir="${XDG_RUNTIME_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/omarchy}"
 pid_file="$runtime_dir/omarchy-screenrecord-pid"
 filename_file="$runtime_dir/omarchy-screenrecord-filename"
 lock_file="$runtime_dir/omarchy-screenrecord.lock"
+starting_file="$runtime_dir/omarchy-screenrecord-starting"
 
 usage() {
   echo "Usage: screen-recorder-ctl status | pause <pid> <start-ticks> | discard <pid> <start-ticks>" >&2
@@ -103,32 +106,61 @@ start_ticks() {
   printf '%s' "${fields[19]}"
 }
 
-# The recorder Omarchy saved the pid of. A saved pid that is no longer a
-# recorder is a recording that ended without a stop: nothing records, and no
-# other recorder counts. Without a saved pid (Omarchy removes it on every
-# stop), a recorder this user runs counts only when it writes a file named
-# as Omarchy names its recordings. Prints the pid.
-find_recorder() {
-  local pid file backend
+# Looks at every recorder this user runs. Sets RECORDING_PID to the
+# recording Omarchy made, or empty, and OTHER_RECORDER to whether a recorder
+# that is not Omarchy's runs (a replay daemon, a manual run): Omarchy's own
+# toggle, without a saved pid, would stop it.
+# The recording is the recorder Omarchy saved the pid of. A saved pid that is
+# no longer a recorder is a recording that ended without a stop: nothing
+# records. Without a saved pid (Omarchy removes it on every stop), a recorder
+# counts only when it writes a file named as Omarchy names its recordings.
+RECORDING_PID=""
+OTHER_RECORDER=false
+scan_recorders() {
+  local pid file backend saved="" have_saved=false
   local -a comm_files
+  RECORDING_PID=""
+  OTHER_RECORDER=false
   if [[ -e $pid_file ]]; then
-    { pid=$(<"$pid_file"); } 2>/dev/null || return 1
-    recorder_backend "$pid" >/dev/null || return 1
-    printf '%s' "$pid"
-    return 0
+    have_saved=true
+    { saved=$(<"$pid_file"); } 2>/dev/null || saved=""
+    recorder_backend "$saved" >/dev/null && RECORDING_PID=$saved
   fi
   shopt -s nullglob
   comm_files=("$proc_root"/[0-9]*/comm)
   shopt -u nullglob
-  ((${#comm_files[@]} > 0)) || return 1
+  ((${#comm_files[@]} > 0)) || return 0
   while IFS= read -r file; do
     pid=${file#"$proc_root"/}
     pid=${pid%/comm}
-    if backend=$(recorder_backend "$pid") && omarchy_recording "$pid" "$backend"; then
-      printf '%s' "$pid"
-      return 0
+    [[ $pid == "$RECORDING_PID" ]] && continue
+    backend=$(recorder_backend "$pid") || continue
+    if ! omarchy_recording "$pid" "$backend"; then
+      OTHER_RECORDER=true
+    elif ! $have_saved && [[ -z $RECORDING_PID ]]; then
+      RECORDING_PID=$pid
     fi
   done < <(grep -lE '^(gpu-screen-reco(rder)?|wf-recorder)$' "${comm_files[@]}" 2>/dev/null)
+}
+
+# Whether Omarchy's start is under way: its marker names a live process of
+# this user that runs omarchy-capture-screenrecording (in its picker, or
+# waiting on its recorder). A marker left by a killed start, or whose pid
+# now belongs to another program, does not count.
+omarchy_starting() {
+  local pid stat arg
+  local -a args=()
+  { pid=$(<"$starting_file"); } 2>/dev/null || return 1
+  valid_pid "$pid" || return 1
+  [[ -O $proc_root/$pid ]] || return 1
+  { stat=$(<"$proc_root/$pid/stat"); } 2>/dev/null || return 1
+  [[ $stat == *") "* ]] || return 1
+  stat=${stat##*) }
+  [[ ${stat:0:1} != "Z" ]] || return 1
+  { mapfile -d '' -t args <"$proc_root/$pid/cmdline"; } 2>/dev/null || return 1
+  for arg in "${args[@]:0:3}"; do
+    [[ ${arg##*/} == "omarchy-capture-screenrecording" ]] && return 0
+  done
   return 1
 }
 
@@ -249,11 +281,14 @@ omarchy_recording() {
 }
 
 cmd_status() {
-  local dir pid backend ticks uptime tck elapsed bytes last last_bytes free webcam=false
+  local dir pid backend ticks uptime tck elapsed bytes last last_bytes free webcam=false starting=false
   dir=$(output_dir)
   free=$(free_bytes "$dir")
+  omarchy_starting && starting=true
+  scan_recorders
+  pid=$RECORDING_PID
 
-  if pid=$(find_recorder) && backend=$(recorder_backend "$pid") && ticks=$(start_ticks "$pid"); then
+  if [[ -n $pid ]] && backend=$(recorder_backend "$pid") && ticks=$(start_ticks "$pid"); then
     { read -r uptime _ <"$proc_root/uptime"; } 2>/dev/null || uptime=0
     [[ $uptime =~ ^[0-9]+(\.[0-9]+)?$ ]] || uptime=0
     tck=$(getconf CLK_TCK 2>/dev/null) || tck=100
@@ -272,16 +307,19 @@ cmd_status() {
       --arg file "$REC_FILE" --argjson bytes "$bytes" --arg outputDir "$dir" --argjson freeBytes "$free" \
       --argjson desktopAudio "$REC_DESKTOP" --argjson microphone "$REC_MIC" --argjson webcam "$webcam" \
       --arg last "$last" --argjson lastBytes "$last_bytes" \
+      --argjson starting "$starting" --argjson otherRecorder "$OTHER_RECORDER" \
       '{recording: true, pid: $pid, backend: $backend, startTicks: $startTicks, elapsed: $elapsed,
         file: $file, bytes: $bytes, outputDir: $outputDir, freeBytes: $freeBytes,
         desktopAudio: $desktopAudio, microphone: $microphone, webcam: $webcam,
-        last: $last, lastBytes: $lastBytes}'
+        last: $last, lastBytes: $lastBytes, starting: $starting, otherRecorder: $otherRecorder}'
   else
     last=$(last_recording "$dir")
     last_bytes=0
     [[ -n $last ]] && last_bytes=$(file_size "$last")
     jq -cn --arg outputDir "$dir" --argjson freeBytes "$free" --arg last "$last" --argjson lastBytes "$last_bytes" \
-      '{recording: false, outputDir: $outputDir, freeBytes: $freeBytes, last: $last, lastBytes: $lastBytes}'
+      --argjson starting "$starting" --argjson otherRecorder "$OTHER_RECORDER" \
+      '{recording: false, outputDir: $outputDir, freeBytes: $freeBytes, last: $last, lastBytes: $lastBytes,
+        starting: $starting, otherRecorder: $otherRecorder}'
   fi
 }
 

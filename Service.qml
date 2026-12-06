@@ -91,10 +91,15 @@ Scope {
   property real launchedAt: 0
   property bool stopping: false
   property real stoppedAt: 0
+  // The recording a stop was sent for ("" during a start).
+  property string stoppingKey: ""
   property bool acting: false
   property bool pendingFullscreen: false
-  // A start waiting for a fresh status read: { fullscreen }.
+  // A start waiting for its checks: { fullscreen, status, webcamDone }, with
+  // status null until a fresh read arrives.
   property var pendingLaunch: null
+  // A webcam check asked for while one ran: run another once it ends.
+  property bool webcamAgain: false
   property var lastPidText: null
   property bool refreshAgain: false
   property bool stateDirReady: false
@@ -106,6 +111,10 @@ Scope {
   readonly property int launchGraceMs: 3000
   readonly property int launchLimitMs: 120000
   readonly property int stopLimitMs: 60000
+  // A status read that runs longer is killed and counts as failed; a start
+  // whose checks have not answered by launchCheckMs is dropped.
+  readonly property int statusTimeoutMs: 5000
+  readonly property int launchCheckMs: 6000
 
   Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
@@ -116,7 +125,9 @@ Scope {
     }
     refreshAgain = false
     statusProc.lastCode = -1
+    statusProc.timedOut = false
     statusProc.running = true
+    statusLimit.restart()
   }
 
   function reportPanel(key, opened) {
@@ -136,8 +147,9 @@ Scope {
   }
 
   function start(fullscreen) {
-    if (status.recording) {
-      notice("service.alreadyRecording", [], true)
+    var known = status.ok ? Model.startRefusal(status) : ""
+    if (known !== "") {
+      notice(known, [], true)
       return false
     }
     // omarchy-capture-screenrecording toggles: a second start while the
@@ -159,20 +171,40 @@ Scope {
   }
 
   // omarchy-capture-screenrecording toggles, and the status in hand may be up
-  // to a poll old: a recording a keybinding started since would be stopped.
-  // So a start first reads the status afresh and launches only if it is
-  // readable and shows no recording.
+  // to a poll old: a recording a keybinding started since would be stopped, a
+  // start in its picker cancelled, and with no pid file any other recorder of
+  // the user's stopped. So a start first reads the status afresh, and checks
+  // the webcam again when it would take one, and launches only if the status
+  // is readable and none of those holds. Both checks must begin after the
+  // request; a start whose checks do not answer in time is dropped.
   function launch(fullscreen) {
     launching = true
     launchedAt = Date.now()
-    pendingLaunch = { fullscreen: fullscreen === true }
+    pendingLaunch = { fullscreen: fullscreen === true, status: null, webcamDone: !options.webcam }
+    launchCheck.restart()
     refresh()
+    if (options.webcam) checkWebcam(true)
+  }
+
+  function tryLaunch() {
+    var request = pendingLaunch
+    if (request === null || request.status === null || !request.webcamDone) return
+    pendingLaunch = null
+    launchCheck.stop()
+    finishLaunch(request, request.status)
+  }
+
+  function dropLaunch(key) {
+    pendingLaunch = null
+    launchCheck.stop()
+    launching = false
+    if (key) notice(key, [], true)
   }
 
   function finishLaunch(request, next) {
-    if (!next.ok || next.recording) {
-      launching = false
-      notice(next.ok ? "service.alreadyRecording" : "service.statusFailed", [], true)
+    var refusal = Model.startRefusal(next)
+    if (refusal !== "") {
+      dropLaunch(refusal)
       return
     }
     launchedAt = Date.now()
@@ -183,16 +215,16 @@ Scope {
   // during a start, it cancels that start.
   function stop() {
     if (countdownLeft > 0) return cancelCountdown()
-    // A start still waiting for its status read has launched nothing yet.
+    // A start still waiting for its checks has launched nothing yet.
     if (pendingLaunch !== null) {
-      pendingLaunch = null
-      launching = false
+      dropLaunch("")
       return true
     }
     if (!status.recording && !launching) return false
     if (stopping || acting) return false
     stopping = true
     stoppedAt = Date.now()
+    stoppingKey = recordingKey
     Quickshell.execDetached(["omarchy-capture-screenrecording", "--stop-recording"])
     return true
   }
@@ -288,7 +320,30 @@ Scope {
     return true
   }
 
-  function checkWebcam() { if (!webcamProc.running) webcamProc.running = true }
+  // `fresh`: the answer must come from a check that began now.
+  function checkWebcam(fresh) {
+    if (webcamProc.running) {
+      if (fresh === true) webcamAgain = true
+      return
+    }
+    webcamAgain = false
+    webcamProc.lastCode = -1
+    webcamProc.running = true
+  }
+
+  // Runs a turn after the check ended; one started since answers instead.
+  function webcamChecked(exitCode) {
+    if (webcamProc.running) return
+    hasWebcam = exitCode === 0
+    if (webcamAgain) {
+      checkWebcam(false)
+      return
+    }
+    if (pendingLaunch !== null) {
+      pendingLaunch.webcamDone = true
+      tryLaunch()
+    }
+  }
 
   function notice(key, args, isError) {
     messageKey = String(key || "")
@@ -321,24 +376,32 @@ Scope {
       saveState()
     }
     status = next
-    if (next.recording) launching = false
-    else stopping = false
+    if (next.recording) {
+      launching = false
+      // A recording other than the one stopped: the stop lost a race with a
+      // start, which went on to record.
+      if (stopping && key !== stoppingKey) stopping = false
+    } else {
+      stopping = false
+    }
     updateClock()
   }
 
   // A start waits for a read that began after it was asked for: the last one
   // of a run, since a refresh during a read queues another.
-  function statusRead(code, text) {
-    var next = Model.parseStatus(code === 0 ? text : "")
+  // Runs a turn after the read ended; a read started since then delivers
+  // its own answer, so this one stands down.
+  function statusRead(code, timedOut, text) {
+    if (statusProc.running) return
+    var next = Model.parseStatus(code === 0 && !timedOut ? text : "")
     applyStatus(next)
     if (refreshAgain) {
       refresh()
       return
     }
-    if (pendingLaunch !== null) {
-      var request = pendingLaunch
-      pendingLaunch = null
-      finishLaunch(request, next)
+    if (pendingLaunch !== null && pendingLaunch.status === null) {
+      pendingLaunch.status = next
+      tryLaunch()
     }
   }
 
@@ -353,8 +416,9 @@ Scope {
     if (launching) {
       startingFile.reload()
       var picking = startingFile.text() !== ""
-      if (now - launchedAt > launchLimitMs
-          || (!picking && pendingLaunch === null && now - launchedAt > launchGraceMs && !statusProc.running && !status.recording))
+      if (now - launchedAt > launchLimitMs)
+        dropLaunch("")
+      else if (!picking && pendingLaunch === null && now - launchedAt > launchGraceMs && !statusProc.running && !status.recording)
         launching = false
     }
     if (stopping && now - stoppedAt > stopLimitMs) stopping = false
@@ -364,7 +428,8 @@ Scope {
     if (countdownLeft > 0) {
       countdownLeft--
       if (countdownLeft === 0) {
-        if (status.recording) notice("service.alreadyRecording", [], true)
+        var known = status.ok ? Model.startRefusal(status) : ""
+        if (known !== "") notice(known, [], true)
         else if (busy) notice("service.startDropped", [], true)
         else launch(pendingFullscreen)
       }
@@ -466,14 +531,36 @@ Scope {
     command: [root.ctlPath, "status"]
     stdout: StdioCollector { id: statusOut; waitForEnd: true }
     property int lastCode: -1
+    property bool timedOut: false
     onExited: function(exitCode, _exitStatus) { statusProc.lastCode = exitCode }
-    onRunningChanged: if (!running) Qt.callLater(function() { root.statusRead(statusProc.lastCode, statusOut.text) })
+    onRunningChanged: if (!running) {
+      statusLimit.stop()
+      Qt.callLater(function() { root.statusRead(statusProc.lastCode, statusProc.timedOut, statusOut.text) })
+    }
+  }
+
+  // A status read that hangs (df or find on a stalled network directory).
+  Timer {
+    id: statusLimit
+    interval: root.statusTimeoutMs
+    onTriggered: if (statusProc.running) {
+      statusProc.timedOut = true
+      statusProc.signal(9)
+    }
+  }
+
+  Timer {
+    id: launchCheck
+    interval: root.launchCheckMs
+    onTriggered: if (root.pendingLaunch !== null) root.dropLaunch("service.statusFailed")
   }
 
   Process {
     id: webcamProc
     command: ["omarchy-hw-webcam"]
-    onExited: function(exitCode, _exitStatus) { root.hasWebcam = exitCode === 0 }
+    property int lastCode: -1
+    onExited: function(exitCode, _exitStatus) { webcamProc.lastCode = exitCode }
+    onRunningChanged: if (!running) Qt.callLater(function() { root.webcamChecked(webcamProc.lastCode) })
   }
 
   Command { id: ctl; timeout: 30000 }

@@ -5,11 +5,15 @@
 # (panel-smoke/contract.txt). It checks that every mode builds and offers its
 # actions, that each panel action reaches the right service function, that
 # markup-shaped names render as plain text, and that the plugin's QML logs no
-# warnings.
+# warnings at all, so an unresolved binding (a misspelled theme colour or
+# style token) fails it.
 #
-# The contract is checked against Service.qml first, and the run is repeated
-# on a copy of Panel.qml with one member misspelled, which must fail: that is
-# what keeps a renamed or mistyped `service.X` from passing unnoticed.
+# Before the run, the contract is checked against Service.qml and every kit
+# member the plugin's QML names (Color.x, Style.font.x, Style.space) against
+# the shell kit, which also covers a binding that is never evaluated. The run
+# is repeated on a copy of Panel.qml with a service property, a service
+# function, a theme colour and a style token misspelled, which must fail on
+# each: that is what keeps a renamed or mistyped name from passing unnoticed.
 #
 # Everything runs in a temporary home and runtime directory; the live shell
 # and the real service are never touched. Skips itself when qs or the shell
@@ -51,6 +55,41 @@ if (( missing )); then
 fi
 contract_env=$(IFS=,; echo "${contract[*]}")
 
+# Each kit singleton member the plugin's QML names (Color.accent,
+# Style.font.caption, Style.space) must exist in the kit. The run below catches
+# a misspelled one whose binding is evaluated; this also catches one that is
+# never evaluated, such as a component's default that every instance overrides.
+# kit_has <file> <member> [<nested member>]
+kit_has() {
+  local file=$1 name=$2 nested=${3:-}
+  grep -Eq "^  ((readonly|default|required)[[:space:]]+)*property[[:space:]]+[A-Za-z.<>]+[[:space:]]+${name}([[:space:]:]|$)|^  function[[:space:]]+${name}[[:space:]]*\\(" "$file" || return 1
+  [[ -z $nested ]] && return 0
+  # A nested member counts only inside a QtObject block of that name.
+  grep -Eq "^  ((readonly)[[:space:]]+)?property[[:space:]]+QtObject[[:space:]]+${name}:" "$file" || return 0
+  awk -v name="$name" -v nested="$nested" '
+    $0 ~ "^  (readonly +)?property +QtObject +" name ":" { inside = 1; next }
+    inside && /^  }/ { exit }
+    inside && $0 ~ "^    ((readonly|default) +)*property +[A-Za-z.<>]+ +" nested "([ :]|$)" { found = 1; exit }
+    END { exit found ? 0 : 1 }' "$file"
+}
+unknown_kit=0
+while read -r use; do
+  use=${use#Commons.}
+  singleton=${use%%.*}
+  rest=${use#*.}
+  member=${rest%%.*}
+  nested=""
+  [[ $rest == *.* ]] && nested=${rest#*.}
+  if ! kit_has "$kit/Commons/$singleton.qml" "$member" "$nested"; then
+    echo "panel.smoke.sh: the shell kit has no $use" >&2
+    unknown_kit=1
+  fi
+done < <(cat "$plugin"/*.qml | grep -oE '\b(Commons\.)?(Color|Style|Border|Util)\.[A-Za-z_]+(\.[A-Za-z_]+)?' | sort -u)
+if (( unknown_kit )); then
+  echo "panel.smoke.sh: FAILED (the plugin's QML names kit members that do not exist)" >&2
+  exit 1
+fi
+
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -83,9 +122,9 @@ run() {
     timeout 90 qs -p "$1/shell.qml" 2>&1)
 }
 
-# The warnings the plugin's own QML logged. The theme's colours do not
-# resolve in the headless run (the live shell assigns them), so those are not
-# counted.
+# Every warning the plugin's own QML logged, none excepted: a binding to a
+# theme colour or style token that does not exist logs "Unable to assign
+# [undefined] to ..." from the plugin's file.
 plugin_warnings() {
   local files qml
   files=""
@@ -93,8 +132,7 @@ plugin_warnings() {
     qml=${qml##*/}
     files+=${files:+|}${qml%.qml}
   done
-  sed 's/\x1b\[[0-9;]*m//g' | grep -E 'WARN|ERROR' | grep -E "@($files)\.qml\[" \
-    | grep -v 'Unable to assign \[undefined\] to QColor' || true
+  sed 's/\x1b\[[0-9;]*m//g' | grep -E 'WARN|ERROR' | grep -E "@($files)\.qml\[" || true
 }
 
 make_config "$tmp/config"
@@ -116,19 +154,31 @@ if [[ -n $warnings ]]; then
   exit 1
 fi
 
-# The same run with one property and one function misspelled must fail.
+# The same run on a copy with misspellings must fail on each of them: a
+# service property and function (the stub records them) and a theme colour
+# and style token (their bindings log warnings from the plugin's file).
 make_config "$tmp/mutant"
-sed -i -e 's/service\.hasWebcam\b/service.hasWebcamm/' -e 's/service\.togglePause()/service.togglePauze()/' "$tmp/mutant/Panel.qml"
-if cmp -s "$plugin/Panel.qml" "$tmp/mutant/Panel.qml"; then
-  echo "panel.smoke.sh: FAILED (the misspelling check found nothing to misspell in Panel.qml)" >&2
-  exit 1
-fi
+for edit in 's/service\.hasWebcam\b/service.hasWebcamm/' 's/service\.togglePause()/service.togglePauze()/' \
+  's/Commons\.Color\.accent\b/Commons.Color.acent/g' 's/Style\.font\.caption\b/Style.font.captoin/g'; do
+  before=$(cksum < "$tmp/mutant/Panel.qml")
+  sed -i -e "$edit" "$tmp/mutant/Panel.qml"
+  if [[ $(cksum < "$tmp/mutant/Panel.qml") == "$before" ]]; then
+    echo "panel.smoke.sh: FAILED (the misspelling check found nothing to change for $edit in Panel.qml)" >&2
+    exit 1
+  fi
+done
 mutant=$(run "$tmp/mutant")
 mutant_results=$(printf '%s\n' "$mutant" | sed 's/\x1b\[[0-9;]*m//g' | grep -o 'SMOKE .*' | sed 's/^SMOKE //')
-if ! printf '%s\n' "$mutant_results" | grep -q 'hasWebcamm' || ! printf '%s\n' "$mutant_results" | grep -q 'togglePauze' \
-  || printf '%s\n' "$mutant_results" | grep -qx 'done 0'; then
-  echo "panel.smoke.sh: FAILED (a misspelled service member in Panel.qml went unnoticed)" >&2
+mutant_warnings=$(printf '%s\n' "$mutant" | plugin_warnings)
+unnoticed=()
+printf '%s\n' "$mutant_results" | grep -q 'hasWebcamm' || unnoticed+=("service.hasWebcamm")
+printf '%s\n' "$mutant_results" | grep -q 'togglePauze' || unnoticed+=("service.togglePauze")
+printf '%s\n' "$mutant_results" | grep -qx 'done 0' && unnoticed+=("the run reported no failure")
+printf '%s\n' "$mutant_warnings" | grep -q 'to QColor' || unnoticed+=("Commons.Color.acent")
+printf '%s\n' "$mutant_warnings" | grep -Eq 'to (int|double|qreal)' || unnoticed+=("Style.font.captoin")
+if (( ${#unnoticed[@]} )); then
+  echo "panel.smoke.sh: FAILED (misspellings in Panel.qml went unnoticed: ${unnoticed[*]})" >&2
   printf '%s\n' "$mutant_results" | grep -v '^ok' | head -n 20 >&2
   exit 1
 fi
-echo "panel.smoke.sh: passed ($checks checks; a misspelled service member fails the run)"
+echo "panel.smoke.sh: passed ($checks checks; misspelled service members, theme colours and style tokens fail the run)"

@@ -3,6 +3,7 @@ import Quickshell
 import Quickshell.Io
 import qs.Commons
 import "ServiceLink.js" as ServiceLink
+import "Model.js" as Model
 
 // Driver for service.smoke.sh: one Service, driven through a recording's life
 // with fake commands first on PATH and a fake screen-recorder-ctl next to it.
@@ -77,6 +78,33 @@ ShellRoot {
   }
 
   function setStatus(args, then) { exec([bin + "/set-status"].concat(args), then) }
+
+  // set-status with environment assignments such as "OTHER=true" or "NOPID=1".
+  function setStatusWith(assignments, args, then) { exec(["env"].concat(assignments, [bin + "/set-status"], args), then) }
+
+  // then() once the service has read a plain idle status.
+  function toIdle(then) {
+    var svc = service
+    setStatus(["idle"], function() {
+      svc.refresh()
+      waitFor(function() { return svc.status.ok && svc.mode === "idle" && !svc.status.otherRecorder && !svc.status.starting && !svc.busy },
+        3000, "a plain idle status", then)
+    })
+  }
+
+  // then() after a start that the fresh status read refuses with `key`,
+  // checking that start() accepted the request and nothing was launched.
+  function refusedStart(key, what, then) {
+    var svc = service
+    var starts = countCalls("capture")
+    var accepted = svc.start(false)
+    check(accepted === true && svc.busy, what + ": the start waits for its checks")
+    waitFor(function() { return !svc.busy && svc.messageKey === key }, 3000, what + " to be refused", function() {
+      check(svc.messageIsError && svc.message === Model.messageFallback(key), what + " is refused (" + svc.message + ")")
+      check(countCalls("capture") === starts, what + ": nothing was launched")
+      then()
+    })
+  }
 
   // then() once a fake's file holds `text` ("" removes it).
   function fakeFile(name, text, then) {
@@ -154,10 +182,9 @@ ShellRoot {
         var saved = root.savedState()
         root.check(saved && saved.options.microphone === true && saved.options.desktopAudio === true && saved.options.webcam === true,
           "the options are saved, the webcam one kept")
-        root.fakeFile("webcam", "1", function() {
-          svc.checkWebcam()
-          root.waitFor(function() { return svc.hasWebcam }, 2000, "the webcam back", root.next)
-        })
+        root.check(!svc.hasWebcam, "the start's check found no webcam")
+        // Plugged back in, unseen until the next start checks.
+        root.fakeFile("webcam", "1", root.next)
       })
     })
   }
@@ -359,24 +386,69 @@ ShellRoot {
 
     { name: "a start checks a fresh status", run: function() {
       var svc = root.service
-      var starts = root.countCalls("capture")
-      // A keybinding started a recording since the last poll.
-      root.setStatus(["recording", "9191", "999", "1", "gpu-screen-recorder", "false"], function() {
-        var accepted = svc.start(false)
-        root.waitFor(function() { return !svc.busy && svc.messageKey === "service.alreadyRecording" }, 3000, "the refusal", function() {
-          root.check(root.countCalls("capture") === starts, "nothing was launched over it (start answered " + accepted + ")")
-          root.setStatus(["idle"], function() {
-            svc.refresh()
-            root.waitFor(function() { return svc.mode === "idle" && svc.status.ok }, 3000, "idle again", function() {
-              root.fakeFile("status-fail", "1", function() {
-                root.check(svc.start(false) === true && svc.busy, "a start waits for the status")
-                root.waitFor(function() { return !svc.busy && svc.messageKey !== "" && svc.messageKey !== "service.alreadyRecording" }, 3000,
-                  "the unreadable status", function() {
-                    root.check(svc.messageKey === "service.statusFailed" && svc.messageIsError, "an unreadable status refuses the start ("
-                      + svc.message + ")")
-                    root.check(root.countCalls("capture") === starts, "nothing was launched")
-                    root.fakeFile("status-fail", "", root.next)
+      // A keybinding started a recording since the last poll; the pid file is
+      // left alone so only the start's own read can see it.
+      root.setStatusWith(["NOPID=1"], ["recording", "9191", "999", "1", "gpu-screen-recorder", "false"], function() {
+        root.refusedStart("service.alreadyRecording", "a recording since the last poll", function() {
+          root.toIdle(function() {
+            root.setStatusWith(["OTHER=true"], ["idle"], function() {
+              root.refusedStart("service.otherRecorder", "another recorder", function() {
+                root.check(svc.start(false) === false && svc.messageKey === "service.otherRecorder" && !svc.busy,
+                  "a known other recorder refuses at once")
+                root.toIdle(function() {
+                  root.setStatusWith(["STARTING=true"], ["idle"], function() {
+                    root.refusedStart("service.omarchyStarting", "an Omarchy start in its picker", function() {
+                      root.toIdle(function() {
+                        root.fakeFile("status-fail", "1", function() {
+                          root.refusedStart("service.statusFailed", "an unreadable status", function() {
+                            root.fakeFile("status-fail", "", function() { root.toIdle(root.next) })
+                          })
+                        })
+                      })
+                    })
                   })
+                })
+              })
+            })
+          })
+        })
+      })
+    } },
+
+    { name: "stop during the start's checks", run: function() {
+      var svc = root.service
+      var starts = root.countCalls("capture")
+      svc.notice("", [], false)
+      root.fakeFile("status-delay", "1.5", function() {
+        root.check(svc.start(false) === true && svc.busy, "the start waits for a slow status read")
+        root.check(svc.stop() === true && !svc.busy, "stop cancels it at once")
+        root.sleep(2500, function() {
+          root.check(root.countCalls("capture") === starts, "the read's late answer launches nothing")
+          root.check(svc.messageKey === "", "and says nothing (" + svc.message + ")")
+          root.fakeFile("status-delay", "", root.next)
+        })
+      })
+    } },
+
+    { name: "a status read that hangs", run: function() {
+      var svc = root.service
+      var starts = root.countCalls("capture")
+      root.fakeFile("status-delay", "9", function() {
+        var began = Date.now()
+        root.check(svc.start(false) === true, "the start waits")
+        root.waitFor(function() { return !svc.busy && svc.messageKey === "service.statusFailed" }, 8000, "the timeout", function() {
+          var waited = Date.now() - began
+          root.check(waited >= 4500 && waited < 5900, "the start is dropped when the read times out (" + waited + " ms)")
+          root.fakeFile("status-delay", "", function() {
+            // The hung read is gone: a new one answers at once.
+            root.setStatusWith(["NOPID=1", "STARTING=true"], ["idle"], function() {
+              svc.refresh()
+              root.waitFor(function() { return svc.status.starting }, 1500, "a new read right after the timeout", function() {
+                root.check(true, "the hung read was killed")
+                root.sleep(4000, function() {
+                  root.check(root.countCalls("capture") === starts, "nothing launches later")
+                  root.toIdle(root.next)
+                })
               })
             })
           })
@@ -388,10 +460,11 @@ ShellRoot {
       var svc = root.service
       root.check(svc.setOption("microphone", true) && svc.setOption("webcam", true) && !svc.setOption("countdown", 4)
         && !svc.setOption("volume", 1) && !svc.setOption("webcam", "yes"), "options are checked")
-      // The camera went away after the option was saved.
+      // The camera went away since the service last checked: the start's
+      // own check must see it.
       root.fakeFile("webcam", "", function() {
-        svc.checkWebcam()
-        root.waitFor(function() { return !svc.hasWebcam }, 2000, "the webcam check", root.startBody)
+        root.check(svc.hasWebcam, "the service still believes in the webcam")
+        root.startBody()
       })
     } },
 
@@ -447,14 +520,27 @@ ShellRoot {
       root.writeFile("next-recording", "6161 888")
       root.waitFor(function() { return !tool.running }, 2000, "the write", function() {
         var began = Date.now()
+        root.check(!svc.hasWebcam, "the service has not seen the webcam come back")
         root.ipc("start")
         root.check(svc.mode === "countdown", "the start IPC counts down too")
         root.waitFor(function() { return svc.mode === "recording" }, 6000, "the delayed start", function() {
           root.check(Date.now() - began >= 2800, "the start waited the countdown (" + (Date.now() - began) + " ms)")
-          root.check(root.hasCall("capture --with-desktop-audio --with-microphone-audio --with-webcam"),
-            "a region start ran, with the webcam now that one is present")
+          root.check(root.hasCall("capture --with-desktop-audio --with-microphone-audio --with-webcam") && svc.hasWebcam,
+            "a region start ran, with the webcam its check found again")
           root.next()
         })
+      })
+    } },
+
+    { name: "a stop that loses to a start", run: function() {
+      var svc = root.service
+      root.fakeFile("stop-loses", "1", function() {
+        root.check(svc.stop() === true && svc.busy, "stop is sent")
+        root.waitFor(function() { return svc.recordingKey === "6262:1" && !svc.busy }, 5000, "the new recording to free the service",
+          function() {
+            root.check(svc.mode === "recording", "the recording that won is followed, and the service is not left busy")
+            root.fakeFile("stop-loses", "", root.next)
+          })
       })
     } },
 
@@ -468,13 +554,43 @@ ShellRoot {
         root.ipc("pause")
         root.ipc("resume")
         root.waitFor(function() { return svc.mode === "recording" && !svc.busy }, 3000, "the IPC resume", function() {
-          root.check(root.countCalls("ctl pause 6161 888") === 2, "pause while paused does nothing")
+          root.check(root.countCalls("ctl pause 6262 1") === 2, "pause while paused does nothing")
           root.ipc("open"); root.ipc("close"); root.ipc("toggle")
           root.ipc("stop")
           root.waitFor(function() { return svc.mode === "idle" && !svc.busy }, 5000, "the IPC stop", function() {
             root.check(root.hasCall("omarchy-shell shell summon " + root.pluginId) && root.hasCall("omarchy-shell shell hide " + root.pluginId)
               && root.hasCall("omarchy-shell shell toggle " + root.pluginId), "panel IPC goes through the shell")
             root.next()
+          })
+        })
+      })
+    } },
+
+    { name: "a countdown that ends while an action runs", run: function() {
+      var svc = root.service
+      var starts = root.countCalls("capture")
+      svc.cycleCountdown()
+      root.check(svc.options.countdown === 5, "a 5 s countdown")
+      root.check(svc.start(false) === true && svc.mode === "countdown", "the countdown runs")
+      root.writeFile("discard-delay", "7")
+      root.waitFor(function() { return !tool.running }, 2000, "the write", function() {
+        // A keybinding recording appears, and is discarded slowly.
+        root.setStatus(["recording", "8181", "1", "0.1", "gpu-screen-recorder", "false"], function() {
+          svc.refresh()
+          root.waitFor(function() { return svc.status.recording }, 3000, "the recording", function() {
+            root.check(svc.discard() === true, "discard runs")
+            root.waitFor(function() { return root.hasCall("ctl discard 8181 1") }, 2000, "the discard call", function() {
+              svc.refresh()
+              root.waitFor(function() { return svc.countdownLeft === 0 }, 7000, "the end of the countdown", function() {
+                root.check(svc.mode === "idle" && svc.busy, "idle while the discard still runs")
+                root.check(svc.messageKey === "service.startDropped" && svc.messageIsError, "the dropped start is announced ("
+                  + svc.message + ")")
+                root.check(root.countCalls("capture") === starts, "nothing was launched")
+                root.waitFor(function() { return !svc.busy }, 6000, "the discard to end", function() {
+                  root.fakeFile("discard-delay", "", root.next)
+                })
+              })
+            })
           })
         })
       })

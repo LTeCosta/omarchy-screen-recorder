@@ -36,7 +36,12 @@ function idleStatus() {
     webcam: false,
     canPause: false,
     last: "",
-    lastBytes: 0
+    lastBytes: 0,
+    // A gpu-screen-recorder or wf-recorder of the user's that is not an
+    // Omarchy recording, and an Omarchy start in its picker or waiting on its
+    // recorder: Omarchy's start toggle would stop or cancel either.
+    otherRecorder: false,
+    starting: false
   }
 }
 
@@ -57,6 +62,8 @@ function parseStatus(raw) {
   status.freeBytes = count(data.freeBytes)
   status.last = text(data.last)
   status.lastBytes = count(data.lastBytes)
+  status.otherRecorder = flag(data.otherRecorder)
+  status.starting = flag(data.starting)
 
   var pid = count(data.pid)
   var backend = data.backend === "gpu-screen-recorder" || data.backend === "wf-recorder" ? data.backend : ""
@@ -193,7 +200,9 @@ var MESSAGES = {
   "service.discardRefused": "Not discarded: the recording's file is not one Omarchy named",
   "service.omarchyBusy": "Omarchy is busy starting or stopping a recording; try again",
   "service.statusFailed": "Could not read the recording status; try again",
-  "service.startDropped": "The recording did not start because another action was still running"
+  "service.startDropped": "The recording did not start because another action was still running",
+  "service.otherRecorder": "Another screen recorder is running; starting would stop it",
+  "service.omarchyStarting": "Omarchy is already starting a recording"
 }
 
 function messageFallback(key) {
@@ -220,6 +229,17 @@ function fillMessage(template, args) {
     var index = Number(digit) - 1
     return index < list.length ? String(list[index]) : match
   })
+}
+
+// Why a start must not run Omarchy's start toggle now, as a message key, or
+// "" when it may: the toggle would stop a running recording, cancel a start in
+// its picker, or, with no pid file, stop any other recorder the user runs.
+function startRefusal(status) {
+  if (!status || status.ok !== true) return "service.statusFailed"
+  if (status.recording) return "service.alreadyRecording"
+  if (status.starting) return "service.omarchyStarting"
+  if (status.otherRecorder) return "service.otherRecorder"
+  return ""
 }
 
 // What a start launches with: the webcam only while one is present, so an

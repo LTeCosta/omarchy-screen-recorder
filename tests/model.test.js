@@ -28,7 +28,9 @@ const recording = {
   microphone: false,
   webcam: true,
   last: "/home/user/Videos/screenrecording-2026-12-05_09-00-00.mp4",
-  lastBytes: 2000000
+  lastBytes: 2000000,
+  otherRecorder: false,
+  starting: false
 }
 const parse = value => Model.parseStatus(JSON.stringify(value))
 
@@ -343,4 +345,35 @@ test("markup-shaped file names pass through as text", () => {
   const report = Model.stateReport(status, null, 0, 1000, null)
   assert.strictEqual(report.file, file)
   assert.strictEqual(JSON.parse(JSON.stringify(report)).file, file)
+})
+
+test("status reports another recorder and an Omarchy start in progress", () => {
+  const idle = { recording: false, outputDir: "/v", freeBytes: 1, last: "", lastBytes: 0 }
+  assert.deepStrictEqual([parse(idle).otherRecorder, parse(idle).starting], [false, false], "absent fields read as false")
+  const other = parse({ ...idle, otherRecorder: true, starting: false })
+  assert.deepStrictEqual([other.ok, other.recording, other.otherRecorder, other.starting], [true, false, true, false])
+  const starting = parse({ ...idle, otherRecorder: false, starting: true })
+  assert.deepStrictEqual([starting.otherRecorder, starting.starting], [false, true])
+  const both = parse({ ...recording, otherRecorder: true, starting: true })
+  assert.deepStrictEqual([both.recording, both.otherRecorder, both.starting], [true, true, true])
+  for (const value of ["true", 1, null, {}]) {
+    const odd = parse({ ...idle, otherRecorder: value, starting: value })
+    assert.deepStrictEqual([odd.otherRecorder, odd.starting], [false, false], JSON.stringify(value))
+  }
+  assert.deepStrictEqual([Model.parseStatus("{").otherRecorder, Model.parseStatus("{").starting], [false, false])
+})
+
+test("startRefusal says when Omarchy's start toggle must not run", () => {
+  const idle = parse({ recording: false, outputDir: "/v", freeBytes: 1, last: "", lastBytes: 0, otherRecorder: false, starting: false })
+  assert.strictEqual(Model.startRefusal(idle), "")
+  assert.strictEqual(Model.startRefusal(Model.idleStatus()), "service.statusFailed", "an unread status refuses")
+  assert.strictEqual(Model.startRefusal(Model.parseStatus("{")), "service.statusFailed")
+  assert.strictEqual(Model.startRefusal(null), "service.statusFailed")
+  assert.strictEqual(Model.startRefusal(parse(recording)), "service.alreadyRecording")
+  assert.strictEqual(Model.startRefusal({ ...plain(idle), starting: true }), "service.omarchyStarting")
+  assert.strictEqual(Model.startRefusal({ ...plain(idle), otherRecorder: true }), "service.otherRecorder")
+  assert.strictEqual(Model.startRefusal({ ...plain(idle), otherRecorder: true, starting: true }), "service.omarchyStarting")
+  assert.strictEqual(Model.startRefusal({ ...plain(parse(recording)), otherRecorder: true }), "service.alreadyRecording")
+  for (const key of ["service.omarchyStarting", "service.otherRecorder", "service.statusFailed", "service.alreadyRecording"])
+    assert.ok(Model.messageFallback(key).length > 0, key)
 })

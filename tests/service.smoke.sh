@@ -91,7 +91,8 @@ SCRIPT
 
 # omarchy-capture-screenrecording: a stop ends the recording; a start begins
 # one as pid <next-pid> after a short while, as the real one does once its
-# recorder has written the file.
+# recorder has written the file. next-recording "none" starts nothing (a
+# cancelled picker); "picker" leaves a start under way (status `starting`).
 cat > "$tmp/bin/omarchy-capture-screenrecording" <<'SCRIPT'
 #!/usr/bin/env bash
 fake=${FAKE_DIR:?}
@@ -104,7 +105,11 @@ elif [[ " $* " == *" --stop-recording "* ]]; then
 else
   sleep 0.3
   read -r pid ticks < "$fake/next-recording"
-  set-status recording "$pid" "$ticks" 0.3 gpu-screen-recorder false
+  case $pid in
+  none) ;;
+  picker) STARTING=true NOPID=1 set-status idle ;;
+  *) set-status recording "$pid" "$ticks" 0.3 gpu-screen-recorder false ;;
+  esac
 fi
 SCRIPT
 
@@ -112,10 +117,14 @@ for name in omarchy-notification-send omarchy-shell omarchy-capture-webcam-resiz
   # shellcheck disable=SC2016 # the fake expands $* when it runs, not here
   printf '#!/usr/bin/env bash\nprintf "%%s %%s\\n" %q "$*" >> "${FAKE_DIR:?}/calls"\n' "$name" > "$tmp/bin/$name"
 done
+# omarchy-hw-webcam: present while the file webcam exists; webcam-delay holds
+# seconds to hang first (the read builtin, so the killed process is this one).
 cat > "$tmp/bin/omarchy-hw-webcam" <<'SCRIPT'
 #!/usr/bin/env bash
-printf 'omarchy-hw-webcam\n' >> "${FAKE_DIR:?}/calls"
-[[ -e ${FAKE_DIR:?}/webcam ]]
+fake=${FAKE_DIR:?}
+printf 'omarchy-hw-webcam\n' >> "$fake/calls"
+[[ -e $fake/webcam-delay ]] && read -r -t "$(cat "$fake/webcam-delay")" _ <> "$fake/fifo"
+[[ -e $fake/webcam ]]
 SCRIPT
 chmod 755 "$tmp/bin"/* "$config/screen-recorder-ctl"
 : > "$tmp/fake/calls"

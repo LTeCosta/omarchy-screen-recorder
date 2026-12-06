@@ -307,6 +307,26 @@ class CtlTest(unittest.TestCase):
         data = self.status()
         self.assertEqual((data["recording"], data["pid"], data["otherRecorder"]), (True, 4242, True))
 
+    def test_an_omarchy_recording_is_never_another_recorder(self):
+        current = self.recording_file()
+        # A lone Omarchy-named recorder without a saved pid is the recording.
+        fakeproc.write_recorder(self.proc, 5555, "gpu-screen-recorder", 10, self.gsr_args(current))
+        data = self.status()
+        self.assertEqual((data["recording"], data["pid"], data["otherRecorder"]), (True, 5555, False))
+        # A second one, wf-recorder with a name relative to its directory.
+        second = self.recording_file("screenrecording-2026-12-06_11-00-00.mp4")
+        fakeproc.write_recorder(self.proc, 6666, "wf-recorder", 11, ["-f", second.name], cwd=str(self.videos))
+        data = self.status()
+        self.assertEqual((data["recording"], data["pid"], data["otherRecorder"]), (True, 5555, False))
+        # Behind a stale saved pid they are not the recording, nor foreign.
+        self.save_pid(4242)
+        data = self.status()
+        self.assertEqual((data["recording"], data["otherRecorder"]), (False, False))
+        # Saved, the recorder is the recording; the other is still Omarchy's.
+        self.save_pid(6666)
+        data = self.status()
+        self.assertEqual((data["recording"], data["pid"], data["otherRecorder"]), (True, 6666, False))
+
     def test_other_recorder_needs_a_real_recorder_of_this_user(self):
         fakeproc.write_entry(self.proc, 200, "gpu-screen-reco", "/usr/bin/gpu-screen-recorder-gtk", 6,
                              ["gpu-screen-recorder-gtk"])

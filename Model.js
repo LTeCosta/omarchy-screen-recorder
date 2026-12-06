@@ -202,7 +202,8 @@ var MESSAGES = {
   "service.statusFailed": "Could not read the recording status; try again",
   "service.startDropped": "The recording did not start because another action was still running",
   "service.otherRecorder": "Another screen recorder is running; starting would stop it",
-  "service.omarchyStarting": "Omarchy is already starting a recording"
+  "service.omarchyStarting": "Omarchy is already starting a recording",
+  "service.webcamTimeout": "The webcam did not answer; recording without it"
 }
 
 function messageFallback(key) {

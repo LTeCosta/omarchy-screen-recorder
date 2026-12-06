@@ -27,7 +27,6 @@ Scope {
     return runtime ? String(runtime) : Model.stateDirectory(Quickshell.env("XDG_STATE_HOME"), Quickshell.env("HOME"), "").replace(/\/$/, "")
   }
   readonly property string pidPath: runtimeDir + "/omarchy-screenrecord-pid"
-  readonly property string startingPath: runtimeDir + "/omarchy-screenrecord-starting"
   readonly property string stateDir: Model.stateDirectory(Quickshell.env("XDG_STATE_HOME"), Quickshell.env("HOME"), pluginId)
   readonly property string statePath: stateDir + "/state.json"
 
@@ -78,6 +77,9 @@ Scope {
   readonly property bool microphoneMuted: micViaWpctl ? (!UntypedInput.known || UntypedInput.muted)
     : (micSource && micSource.audio ? micSource.audio.muted : true)
   property bool hasWebcam: false
+  // A status read or webcam check is running.
+  readonly property bool reading: statusProc.running
+  readonly property bool webcamChecking: webcamProc.running
   // { instanceKey: opened }, one entry per live widget.
   property var panels: ({})
   readonly property int openPanels: Model.openPanelCount(panels)
@@ -114,6 +116,7 @@ Scope {
   // A status read that runs longer is killed and counts as failed; a start
   // whose checks have not answered by launchCheckMs is dropped.
   readonly property int statusTimeoutMs: 5000
+  readonly property int webcamTimeoutMs: 3000
   readonly property int launchCheckMs: 6000
 
   Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
@@ -126,6 +129,7 @@ Scope {
     refreshAgain = false
     statusProc.lastCode = -1
     statusProc.timedOut = false
+    statusProc.startedAt = Date.now()
     statusProc.running = true
     statusLimit.restart()
   }
@@ -146,10 +150,13 @@ Scope {
     return binary === "gpu-screen-recorder" || binary === "wf-recorder"
   }
 
+  // Only a running recording refuses at once: it is polled while it runs, so
+  // the status in hand is fresh about it. Whether another recorder runs or an
+  // Omarchy start is under way is read only now and then, so launch()'s fresh
+  // read decides those.
   function start(fullscreen) {
-    var known = status.ok ? Model.startRefusal(status) : ""
-    if (known !== "") {
-      notice(known, [], true)
+    if (status.ok && status.recording) {
+      notice("service.alreadyRecording", [], true)
       return false
     }
     // omarchy-capture-screenrecording toggles: a second start while the
@@ -180,7 +187,7 @@ Scope {
   function launch(fullscreen) {
     launching = true
     launchedAt = Date.now()
-    pendingLaunch = { fullscreen: fullscreen === true, status: null, webcamDone: !options.webcam }
+    pendingLaunch = { fullscreen: fullscreen === true, status: null, webcamDone: !options.webcam, webcamTimedOut: false }
     launchCheck.restart()
     refresh()
     if (options.webcam) checkWebcam(true)
@@ -209,6 +216,7 @@ Scope {
     }
     launchedAt = Date.now()
     Quickshell.execDetached(Model.startCommand(Model.launchOptions(options, hasWebcam), request.fullscreen))
+    if (request.webcamTimedOut) notice("service.webcamTimeout", [], true)
   }
 
   // Omarchy's own stop finalizes the file and shows the "saved" notice; sent
@@ -328,19 +336,23 @@ Scope {
     }
     webcamAgain = false
     webcamProc.lastCode = -1
+    webcamProc.timedOut = false
     webcamProc.running = true
+    webcamLimit.restart()
   }
 
-  // Runs a turn after the check ended; one started since answers instead.
-  function webcamChecked(exitCode) {
+  // Runs a turn after the check ended; one started since answers instead. A
+  // check that hung counts as no webcam, and a start goes on without it.
+  function webcamChecked(exitCode, timedOut) {
     if (webcamProc.running) return
-    hasWebcam = exitCode === 0
+    hasWebcam = exitCode === 0 && !timedOut
     if (webcamAgain) {
       checkWebcam(false)
       return
     }
     if (pendingLaunch !== null) {
       pendingLaunch.webcamDone = true
+      pendingLaunch.webcamTimedOut = timedOut === true
       tryLaunch()
     }
   }
@@ -391,7 +403,7 @@ Scope {
   // of a run, since a refresh during a read queues another.
   // Runs a turn after the read ended; a read started since then delivers
   // its own answer, so this one stands down.
-  function statusRead(code, timedOut, text) {
+  function statusRead(code, timedOut, text, startedAt) {
     if (statusProc.running) return
     var next = Model.parseStatus(code === 0 && !timedOut ? text : "")
     applyStatus(next)
@@ -399,6 +411,11 @@ Scope {
       refresh()
       return
     }
+    // A launched start ends without a recording (a cancelled picker, a start
+    // that failed) once a read begun past the grace shows no Omarchy start
+    // under way. ctl's `starting` discounts a marker its start left behind.
+    if (launching && pendingLaunch === null && next.ok && !next.starting && startedAt - launchedAt > launchGraceMs)
+      launching = false
     if (pendingLaunch !== null && pendingLaunch.status === null) {
       pendingLaunch.status = next
       tryLaunch()
@@ -413,14 +430,7 @@ Scope {
       refresh()
     }
     var now = Date.now()
-    if (launching) {
-      startingFile.reload()
-      var picking = startingFile.text() !== ""
-      if (now - launchedAt > launchLimitMs)
-        dropLaunch("")
-      else if (!picking && pendingLaunch === null && now - launchedAt > launchGraceMs && !statusProc.running && !status.recording)
-        launching = false
-    }
+    if (launching && now - launchedAt > launchLimitMs) dropLaunch("")
     if (stopping && now - stoppedAt > stopLimitMs) stopping = false
   }
 
@@ -428,8 +438,7 @@ Scope {
     if (countdownLeft > 0) {
       countdownLeft--
       if (countdownLeft === 0) {
-        var known = status.ok ? Model.startRefusal(status) : ""
-        if (known !== "") notice(known, [], true)
+        if (status.ok && status.recording) notice("service.alreadyRecording", [], true)
         else if (busy) notice("service.startDropped", [], true)
         else launch(pendingFullscreen)
       }
@@ -509,11 +518,12 @@ Scope {
   }
 
   // While a recording runs: its size, rate and end. Closer while a panel
-  // shows them or a stop is under way.
+  // shows them or a stop is under way. While a launched start has not yet
+  // shown a recording: whether Omarchy's start is still under way.
   Timer {
     id: statusTimer
-    interval: root.stopping ? 1000 : (root.openPanels > 0 ? 2000 : 5000)
-    running: root.status.recording || root.stopping
+    interval: root.stopping ? 1000 : (root.openPanels > 0 || root.launching ? 2000 : 5000)
+    running: root.status.recording || root.stopping || (root.launching && root.pendingLaunch === null)
     repeat: true
     onTriggered: root.refresh()
   }
@@ -532,10 +542,11 @@ Scope {
     stdout: StdioCollector { id: statusOut; waitForEnd: true }
     property int lastCode: -1
     property bool timedOut: false
+    property real startedAt: 0
     onExited: function(exitCode, _exitStatus) { statusProc.lastCode = exitCode }
     onRunningChanged: if (!running) {
       statusLimit.stop()
-      Qt.callLater(function() { root.statusRead(statusProc.lastCode, statusProc.timedOut, statusOut.text) })
+      Qt.callLater(function() { root.statusRead(statusProc.lastCode, statusProc.timedOut, statusOut.text, statusProc.startedAt) })
     }
   }
 
@@ -559,8 +570,22 @@ Scope {
     id: webcamProc
     command: ["omarchy-hw-webcam"]
     property int lastCode: -1
+    property bool timedOut: false
     onExited: function(exitCode, _exitStatus) { webcamProc.lastCode = exitCode }
-    onRunningChanged: if (!running) Qt.callLater(function() { root.webcamChecked(webcamProc.lastCode) })
+    onRunningChanged: if (!running) {
+      webcamLimit.stop()
+      Qt.callLater(function() { root.webcamChecked(webcamProc.lastCode, webcamProc.timedOut) })
+    }
+  }
+
+  // omarchy-hw-webcam can fall back to v4l2-ctl, which a wedged camera hangs.
+  Timer {
+    id: webcamLimit
+    interval: root.webcamTimeoutMs
+    onTriggered: if (webcamProc.running) {
+      webcamProc.timedOut = true
+      webcamProc.signal(9)
+    }
   }
 
   Command { id: ctl; timeout: 30000 }
@@ -574,13 +599,6 @@ Scope {
     blockAllReads: true
   }
 
-  FileView {
-    id: startingFile
-    path: root.startingPath
-    printErrors: false
-    preload: false
-    blockAllReads: true
-  }
 
   FileView {
     id: stateFile

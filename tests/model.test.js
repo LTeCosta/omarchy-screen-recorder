@@ -374,6 +374,7 @@ test("startRefusal says when Omarchy's start toggle must not run", () => {
   assert.strictEqual(Model.startRefusal({ ...plain(idle), otherRecorder: true }), "service.otherRecorder")
   assert.strictEqual(Model.startRefusal({ ...plain(idle), otherRecorder: true, starting: true }), "service.omarchyStarting")
   assert.strictEqual(Model.startRefusal({ ...plain(parse(recording)), otherRecorder: true }), "service.alreadyRecording")
-  for (const key of ["service.omarchyStarting", "service.otherRecorder", "service.statusFailed", "service.alreadyRecording"])
+  for (const key of ["service.omarchyStarting", "service.otherRecorder", "service.statusFailed", "service.alreadyRecording",
+    "service.webcamTimeout"])
     assert.ok(Model.messageFallback(key).length > 0, key)
 })

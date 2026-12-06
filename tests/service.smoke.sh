@@ -2,8 +2,10 @@
 # Smoke test of Service.qml in a headless Quickshell, built on the installed
 # Omarchy shell kit. tests/smoke/shell.qml drives one service through idle
 # polling, a recording that appears, the clock, pause and resume across a
-# reloaded service, a recorder that cannot pause, stop, start with and without
-# a countdown, discard, the panel count, the openers and the IPC target.
+# reloaded service, a recorder that cannot pause, refused discards that keep
+# the pause, stop, starts checked against a fresh status, the webcam option
+# without a webcam, a countdown (cancelled, overtaken by a recording, and run
+# out), discard, the panel count, the openers and the IPC target.
 #
 # Everything runs in a temporary home and runtime directory. Fakes of
 # screen-recorder-ctl (placed next to Service.qml, where the service looks for
@@ -57,17 +59,22 @@ fi
 SCRIPT
 
 # The fake screen-recorder-ctl: pause and discard answer with the exit code
-# in pause-code / discard-code (0 by default).
+# in pause-code / discard-code (0 by default); only a discard that ends the
+# recording (0, or 4 when the Trash failed) leaves it idle. status fails
+# while status-fail exists.
 cat > "$config/screen-recorder-ctl" <<'SCRIPT'
 #!/usr/bin/env bash
 fake=${FAKE_DIR:?}
 printf 'ctl %s\n' "$*" >> "$fake/calls"
 case $1 in
-status) cat "$fake/status.json" ;;
+status)
+  [[ -e $fake/status-fail ]] && exit 1
+  cat "$fake/status.json"
+  ;;
 pause) exit "$(cat "$fake/pause-code" 2>/dev/null || echo 0)" ;;
 discard)
   code=$(cat "$fake/discard-code" 2>/dev/null || echo 0)
-  set-status idle
+  [[ $code == 0 || $code == 4 ]] && set-status idle
   [[ $code == 0 ]] && echo /videos/screenrecording-new.mp4
   exit "$code"
   ;;

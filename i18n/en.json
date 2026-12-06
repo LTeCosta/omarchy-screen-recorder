@@ -49,7 +49,7 @@
   "webcam.title": "Overlay size",
   "webcam.detail": "Resize the webcam overlay",
   "webcam.smaller": "Smaller (h)",
-  "webcam.larger": "Larger (l)",
+  "webcam.larger": "Larger (l or Enter)",
   "option.desktopAudio": "Desktop audio",
   "option.desktopAudio.detail": "What your computer plays",
   "option.microphone": "Microphone",
@@ -88,5 +88,11 @@
   "service.recordingGone": "The recording has already ended",
   "service.trashFailed": "The recording ended, but it could not be moved to the Trash",
   "service.actionFailed": "The recorder did not respond",
-  "service.discarded": "Recording discarded; moved to the Trash"
+  "service.discarded": "Recording discarded; moved to the Trash",
+  "service.discardRefused": "Not discarded: the recording's file is not one Omarchy named",
+  "service.omarchyBusy": "Omarchy is busy starting or stopping a recording; try again",
+  "service.statusFailed": "Could not read the recording status; try again",
+  "service.startDropped": "The recording did not start because another action was still running",
+
+  "preview.error": "Could not start the recording"
 }

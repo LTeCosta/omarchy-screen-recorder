@@ -6,17 +6,21 @@
 #       Print one JSON object: whether a recording runs, its recorder, pid,
 #       start time, length so far, output file and size, the audio it takes,
 #       the free space where it is written, and the newest saved recording.
+#       Only a recording Omarchy made counts: Omarchy saved its pid, or its
+#       file is named screenrecording-*.mp4. Any other gpu-screen-recorder or
+#       wf-recorder (a replay daemon, a manual run) reads as not recording.
 #   screen-recorder-ctl pause <pid> <start-ticks>
-#       Toggle pause on that gpu-screen-recorder (SIGUSR2).
+#       Toggle pause on that gpu-screen-recorder (SIGUSR2), if Omarchy made it.
 #   screen-recorder-ctl discard <pid> <start-ticks>
 #       End that recording without saving it, close the webcam overlay, let
 #       Omarchy clean up after it, and move the unfinished file to the Trash.
 #       Prints the trashed path.
 #
-# Exit status: 0 done; 1 no such recording, or Omarchy is busy starting or
-# stopping one; 2 usage; 3 the recorder cannot pause (wf-recorder); 4 the
-# recording ended but its file could not be moved to the Trash; 5 discard
-# refused because the recording's file is unknown or not one Omarchy names.
+# Exit status: 0 done; 1 no such recording (or not one Omarchy made, for
+# pause); 2 usage; 3 the recorder cannot pause (wf-recorder); 4 the recording
+# ended but its file could not be moved to the Trash; 5 discard refused
+# because the recording's file is unknown or not one Omarchy names; 6 discard
+# not attempted because Omarchy stayed busy starting or stopping a recording.
 #
 # <pid> and <start-ticks> name one recorder process: a pid alone could have
 # been reused since the plugin last looked. Only a recorder owned by the
@@ -101,11 +105,11 @@ start_ticks() {
 
 # The recorder Omarchy saved the pid of. A saved pid that is no longer a
 # recorder is a recording that ended without a stop: nothing records, and no
-# other recorder counts. Without a saved pid (a recording started before
-# Omarchy saved pids), any recorder this user runs counts, as for Omarchy's
-# own indicator. Prints the pid.
+# other recorder counts. Without a saved pid (Omarchy removes it on every
+# stop), a recorder this user runs counts only when it writes a file named
+# as Omarchy names its recordings. Prints the pid.
 find_recorder() {
-  local pid file
+  local pid file backend
   local -a comm_files
   if [[ -e $pid_file ]]; then
     { pid=$(<"$pid_file"); } 2>/dev/null || return 1
@@ -120,7 +124,7 @@ find_recorder() {
   while IFS= read -r file; do
     pid=${file#"$proc_root"/}
     pid=${pid%/comm}
-    if recorder_backend "$pid" >/dev/null; then
+    if backend=$(recorder_backend "$pid") && omarchy_recording "$pid" "$backend"; then
       printf '%s' "$pid"
       return 0
     fi
@@ -233,20 +237,30 @@ read_arguments() {
   fi
 }
 
+# Whether <pid>, a recorder running <backend>, is a recording Omarchy made:
+# Omarchy saved its pid, or its file has Omarchy's name. Sets what
+# read_arguments sets.
+omarchy_recording() {
+  local pid=$1 backend=$2
+  FROM_PID_FILE=false
+  saved_pid_is "$pid" && FROM_PID_FILE=true
+  read_arguments "$pid" "$backend"
+  $FROM_PID_FILE || [[ ${REC_FILE##*/} == screenrecording-*.mp4 ]]
+}
+
 cmd_status() {
   local dir pid backend ticks uptime tck elapsed bytes last last_bytes free webcam=false
   dir=$(output_dir)
   free=$(free_bytes "$dir")
 
   if pid=$(find_recorder) && backend=$(recorder_backend "$pid") && ticks=$(start_ticks "$pid"); then
-    saved_pid_is "$pid" && FROM_PID_FILE=true
     { read -r uptime _ <"$proc_root/uptime"; } 2>/dev/null || uptime=0
     [[ $uptime =~ ^[0-9]+(\.[0-9]+)?$ ]] || uptime=0
     tck=$(getconf CLK_TCK 2>/dev/null) || tck=100
     [[ $tck =~ ^[1-9][0-9]*$ ]] || tck=100
     elapsed=$(LC_ALL=C awk -v u="$uptime" -v t="$ticks" -v h="$tck" 'BEGIN { e = u - t / h; if (e < 0) e = 0; printf "%.3f", e }')
     [[ $elapsed =~ ^[0-9]+\.[0-9]+$ ]] || elapsed=0
-    read_arguments "$pid" "$backend"
+    omarchy_recording "$pid" "$backend"
     bytes=0
     [[ -n $REC_FILE ]] && bytes=$(file_size "$REC_FILE")
     webcam_overlay_running && webcam=true
@@ -275,6 +289,10 @@ cmd_pause() {
   local backend
   backend=$(same_recorder "$1" "$2") || {
     echo "No such recording" >&2
+    exit 1
+  }
+  omarchy_recording "$1" "$backend" || {
+    echo "Not an Omarchy recording" >&2
     exit 1
   }
   if [[ $backend != "gpu-screen-recorder" ]]; then
@@ -312,8 +330,7 @@ cmd_discard() {
     echo "No such recording" >&2
     exit 1
   }
-  saved_pid_is "$pid" && FROM_PID_FILE=true
-  read_arguments "$pid" "$backend"
+  omarchy_recording "$pid" "$backend"
   name=${REC_FILE##*/}
   if [[ -z $REC_FILE || $name != screenrecording-*.mp4 ]]; then
     echo "Not an Omarchy recording; not discarded" >&2
@@ -324,11 +341,11 @@ cmd_discard() {
   # keybinding cannot finalize and announce the file being discarded. The
   # lock is opened read-only: its file belongs to Omarchy. When a start or
   # stop holds it for more than 3 s, discard leaves the recording alone and
-  # exits 1.
+  # exits 6.
   if [[ -f $lock_file ]] && { exec {lock_fd}<"$lock_file"; } 2>/dev/null; then
     if ! flock -w 3 "$lock_fd"; then
       echo "Omarchy is starting or stopping a recording" >&2
-      exit 1
+      exit 6
     fi
     if ! same_recorder "$pid" "$ticks" >/dev/null; then
       echo "No such recording" >&2

@@ -39,13 +39,42 @@ Scope {
   property real recordedMs: 0
   property int countdownLeft: 0
   readonly property bool busy: launching || stopping || acting
-  property string message: ""
+  // The last notice, as a catalog key and its %1.. arguments; `message` is
+  // its text in the current language, cleared after 6 s.
+  property string messageKey: ""
+  property var messageArgs: []
   property bool messageIsError: false
-  readonly property var micSource: Pipewire.defaultAudioSource
+  readonly property string message: messageKey !== ""
+    ? Model.fillMessage(strings.t(messageKey, Model.messageFallback(messageKey)), messageArgs) : ""
+  // The microphone the recording takes in: the source linked into the
+  // recorder's own capture stream, as Omarchy's recording indicator finds it,
+  // which need not be the default input any more. Without one (no recording,
+  // or no microphone in it yet), the default input.
+  readonly property var captureStreams: {
+    if (!status.recording || !status.microphone || !Pipewire.nodes) return []
+    var nodes = Pipewire.nodes.values
+    var streams = []
+    for (var i = 0; i < nodes.length; i++)
+      if (nodes[i] && nodes[i].isStream && !nodes[i].isSink) streams.push(nodes[i])
+    return streams
+  }
+  readonly property var recordedMicrophone: {
+    if (captureStreams.length === 0 || !Pipewire.linkGroups) return null
+    var groups = Pipewire.linkGroups.values
+    for (var i = 0; i < groups.length; i++) {
+      var source = groups[i].source
+      var stream = groups[i].target
+      if (!source || !stream || !isRecorderStream(stream)) continue
+      if (source.isSink || source.isStream || !source.audio) continue
+      return source
+    }
+    return null
+  }
+  readonly property var micSource: recordedMicrophone ? recordedMicrophone : Pipewire.defaultAudioSource
   readonly property bool microphoneAvailable: micSource !== null
-  // A virtual source has no PwNode.audio in Quickshell; its mute goes through
-  // wpctl (UntypedInput), as the shell's own microphone widget does.
-  readonly property bool micViaWpctl: UntypedInput.active
+  // A virtual default source has no PwNode.audio in Quickshell; its mute goes
+  // through wpctl (UntypedInput), as the shell's own microphone widget does.
+  readonly property bool micViaWpctl: !recordedMicrophone && UntypedInput.active
   readonly property bool microphoneMuted: micViaWpctl ? (!UntypedInput.known || UntypedInput.muted)
     : (micSource && micSource.audio ? micSource.audio.muted : true)
   property bool hasWebcam: false
@@ -64,6 +93,8 @@ Scope {
   property real stoppedAt: 0
   property bool acting: false
   property bool pendingFullscreen: false
+  // A start waiting for a fresh status read: { fullscreen }.
+  property var pendingLaunch: null
   property var lastPidText: null
   property bool refreshAgain: false
   property bool stateDirReady: false
@@ -99,9 +130,14 @@ Scope {
 
   function forgetPanel(key) { panels = Model.withoutPanel(panels, String(key)) }
 
+  function isRecorderStream(node) {
+    var binary = node && node.properties ? node.properties["application.process.binary"] : ""
+    return binary === "gpu-screen-recorder" || binary === "wf-recorder"
+  }
+
   function start(fullscreen) {
     if (status.recording) {
-      notice(strings.t("service.alreadyRecording", "A recording is already running"), true)
+      notice("service.alreadyRecording", [], true)
       return false
     }
     // omarchy-capture-screenrecording toggles: a second start while the
@@ -122,16 +158,37 @@ Scope {
     return true
   }
 
+  // omarchy-capture-screenrecording toggles, and the status in hand may be up
+  // to a poll old: a recording a keybinding started since would be stopped.
+  // So a start first reads the status afresh and launches only if it is
+  // readable and shows no recording.
   function launch(fullscreen) {
     launching = true
     launchedAt = Date.now()
-    Quickshell.execDetached(Model.startCommand(options, fullscreen))
+    pendingLaunch = { fullscreen: fullscreen === true }
+    refresh()
+  }
+
+  function finishLaunch(request, next) {
+    if (!next.ok || next.recording) {
+      launching = false
+      notice(next.ok ? "service.alreadyRecording" : "service.statusFailed", [], true)
+      return
+    }
+    launchedAt = Date.now()
+    Quickshell.execDetached(Model.startCommand(Model.launchOptions(options, hasWebcam), request.fullscreen))
   }
 
   // Omarchy's own stop finalizes the file and shows the "saved" notice; sent
   // during a start, it cancels that start.
   function stop() {
     if (countdownLeft > 0) return cancelCountdown()
+    // A start still waiting for its status read has launched nothing yet.
+    if (pendingLaunch !== null) {
+      pendingLaunch = null
+      launching = false
+      return true
+    }
     if (!status.recording && !launching) return false
     if (stopping || acting) return false
     stopping = true
@@ -143,7 +200,7 @@ Scope {
   function togglePause() {
     if (!status.recording || busy) return false
     if (!status.canPause) {
-      notice(strings.t("service.cannotPause", "wf-recorder cannot pause a recording"), true)
+      notice("service.cannotPause", [], true)
       return false
     }
     var key = recordingKey
@@ -170,25 +227,22 @@ Scope {
     ctl.begin([ctlPath, "discard", String(status.pid), String(status.startTicks)], function(code, _out) {
       root.acting = false
       var outcome = Model.discardOutcome(code)
+      // The pause bookkeeping follows the next status read: it is dropped
+      // once the recording is gone, and kept when a refused or failed discard
+      // left it running, paused or not.
       if (outcome === "discarded") {
-        var text = strings.t("service.discarded", "Recording discarded; moved to the Trash")
-        Quickshell.execDetached(["omarchy-notification-send", text])
-        root.notice(text, false)
+        Quickshell.execDetached(["omarchy-notification-send", strings.t("service.discarded", Model.messageFallback("service.discarded"))])
+        root.notice("service.discarded", [], false)
+        root.refresh()
       } else {
         root.actionFailed(outcome)
       }
-      root.pause = Model.emptyPause("")
-      root.saveState()
-      root.refresh()
     })
     return true
   }
 
   function actionFailed(outcome) {
-    if (outcome === "cannotPause") notice(strings.t("service.cannotPause", "wf-recorder cannot pause a recording"), true)
-    else if (outcome === "gone") notice(strings.t("service.recordingGone", "The recording has already ended"), true)
-    else if (outcome === "trashFailed") notice(strings.t("service.trashFailed", "The recording ended, but it could not be moved to the Trash"), true)
-    else notice(strings.t("service.actionFailed", "The recorder did not respond"), true)
+    notice(Model.outcomeMessage(outcome), [], true)
     if (outcome !== "cannotPause") refresh()
   }
 
@@ -236,10 +290,11 @@ Scope {
 
   function checkWebcam() { if (!webcamProc.running) webcamProc.running = true }
 
-  function notice(text, isError) {
-    message = String(text || "")
-    messageIsError = isError === true && message !== ""
-    if (message !== "") messageTimer.restart()
+  function notice(key, args, isError) {
+    messageKey = String(key || "")
+    messageArgs = Array.isArray(args) ? args : []
+    messageIsError = isError === true && messageKey !== ""
+    if (messageKey !== "") messageTimer.restart()
   }
 
   function shellPanel(action) { Quickshell.execDetached(["omarchy-shell", "shell", action, pluginId]) }
@@ -271,6 +326,22 @@ Scope {
     updateClock()
   }
 
+  // A start waits for a read that began after it was asked for: the last one
+  // of a run, since a refresh during a read queues another.
+  function statusRead(code, text) {
+    var next = Model.parseStatus(code === 0 ? text : "")
+    applyStatus(next)
+    if (refreshAgain) {
+      refresh()
+      return
+    }
+    if (pendingLaunch !== null) {
+      var request = pendingLaunch
+      pendingLaunch = null
+      finishLaunch(request, next)
+    }
+  }
+
   function pidTick() {
     pidFile.reload()
     var text = pidFile.text()
@@ -282,7 +353,8 @@ Scope {
     if (launching) {
       startingFile.reload()
       var picking = startingFile.text() !== ""
-      if (now - launchedAt > launchLimitMs || (!picking && now - launchedAt > launchGraceMs && !statusProc.running && !status.recording))
+      if (now - launchedAt > launchLimitMs
+          || (!picking && pendingLaunch === null && now - launchedAt > launchGraceMs && !statusProc.running && !status.recording))
         launching = false
     }
     if (stopping && now - stoppedAt > stopLimitMs) stopping = false
@@ -291,7 +363,11 @@ Scope {
   function clockTick() {
     if (countdownLeft > 0) {
       countdownLeft--
-      if (countdownLeft === 0 && !status.recording && !busy) launch(pendingFullscreen)
+      if (countdownLeft === 0) {
+        if (status.recording) notice("service.alreadyRecording", [], true)
+        else if (busy) notice("service.startDropped", [], true)
+        else launch(pendingFullscreen)
+      }
     }
     updateClock()
   }
@@ -324,6 +400,9 @@ Scope {
 
   onOpenPanelsChanged: statusTimer.restart()
 
+  // Tracked, because a node's properties, which name the program behind it,
+  // stay empty until it is bound.
+  PwObjectTracker { objects: root.captureStreams }
   PwObjectTracker { objects: root.micSource ? [root.micSource] : [] }
 
   Timer {
@@ -353,7 +432,7 @@ Scope {
   Timer {
     id: messageTimer
     interval: 6000
-    onTriggered: root.notice("", false)
+    onTriggered: root.notice("", [], false)
   }
 
   // The pid file Omarchy writes on start and removes on stop.
@@ -388,10 +467,7 @@ Scope {
     stdout: StdioCollector { id: statusOut; waitForEnd: true }
     property int lastCode: -1
     onExited: function(exitCode, _exitStatus) { statusProc.lastCode = exitCode }
-    onRunningChanged: if (!running) Qt.callLater(function() {
-      root.applyStatus(Model.parseStatus(statusProc.lastCode === 0 ? statusOut.text : ""))
-      if (root.refreshAgain) root.refresh()
-    })
+    onRunningChanged: if (!running) Qt.callLater(function() { root.statusRead(statusProc.lastCode, statusOut.text) })
   }
 
   Process {

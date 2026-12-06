@@ -261,19 +261,33 @@ class CtlTest(unittest.TestCase):
                 (self.run_dir / "omarchy-screenrecord-pid").write_text(garbage)
                 self.assertIs(self.status()["recording"], False)
 
-    def test_without_pid_file_any_recorder_of_the_user_counts(self):
+    def test_without_pid_file_only_a_recorder_writing_an_omarchy_file_counts(self):
         current = self.recording_file()
         fakeproc.write_entry(self.proc, 100, "bash", "/usr/bin/bash", 5, ["bash"])
+        # A replay daemon and a manual recording are not Omarchy's.
+        fakeproc.write_recorder(self.proc, 200, "gpu-screen-recorder", 6,
+                                ["-w", "screen", "-c", "mp4", "-r", "60", "-o", str(self.home / "Replays")])
+        fakeproc.write_recorder(self.proc, 300, "wf-recorder", 7, ["-f", str(self.videos / "talk.mp4")])
+        self.assertIs(self.status()["recording"], False)
         fakeproc.write_recorder(self.proc, 5555, "gpu-screen-recorder", 10, self.gsr_args(current))
         data = self.status()
         self.assertIs(data["recording"], True)
         self.assertEqual(data["pid"], 5555)
+        self.assertEqual(data["file"], str(current))
+
+    def test_a_saved_pid_counts_whatever_its_file_is_named(self):
+        fakeproc.write_recorder(self.proc, 4242, "gpu-screen-recorder", 10, ["-w", "portal", "-o", "/srv/x.mp4"])
+        self.assertIs(self.status()["recording"], False)
+        self.save_pid(4242)
+        data = self.status()
+        self.assertIs(data["recording"], True)
+        self.assertEqual(data["file"], "/srv/x.mp4")
 
     def test_saved_file_name_is_used_only_for_the_saved_pid(self):
         current = self.recording_file()
         (self.run_dir / "omarchy-screenrecord-filename").write_text(f"{current}\n")
         fakeproc.write_recorder(self.proc, 5555, "gpu-screen-recorder", 10, ["-w", "portal"])
-        self.assertEqual(self.status()["file"], "")
+        self.assertIs(self.status()["recording"], False)
         self.save_pid(5555)
         self.assertEqual(self.status()["file"], str(current))
 
@@ -360,6 +374,19 @@ class CtlTest(unittest.TestCase):
         self.assertIn("cannot pause", result.stderr)
         time.sleep(0.2)
         self.assertEqual(signals.read_text(), "")
+
+    def test_pause_refuses_a_recorder_omarchy_did_not_make(self):
+        _child, pid, signals = self.spawn("gpu-screen-recorder", ["-w", "screen", "-o", str(self.home / "Replays")],
+                                          ticks=4000)
+        result = self.ctl("pause", str(pid), "4000")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Not an Omarchy recording", result.stderr)
+        time.sleep(0.2)
+        self.assertEqual(signals.read_text(), "")
+        # The same recorder, once Omarchy saved its pid, is Omarchy's.
+        self.save_pid(pid)
+        self.assertEqual(self.ctl("pause", str(pid), "4000").returncode, 0)
+        self.wait_for_line(signals, "USR2")
 
     def test_pause_refuses_a_reused_pid_and_bad_arguments(self):
         _child, pid, signals = self.spawn("gpu-screen-recorder", self.gsr_args(self.recording_file()), ticks=4000)
@@ -457,7 +484,7 @@ class CtlTest(unittest.TestCase):
         with open(self.run_dir / "omarchy-screenrecord.lock", "rb") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             result = self.ctl("discard", str(pid), "4000")
-        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.returncode, 6)
         self.assertIn("starting or stopping", result.stderr)
         self.assertIsNone(child.poll())
         self.assertEqual(signals.read_text(), "")

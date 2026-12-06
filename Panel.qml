@@ -64,7 +64,8 @@ Panel {
     : (mode === "recording" ? "\u{F044A}" : (mode === "paused" ? "\u{F03E4}" : "\u{F0EC2}"))
   readonly property color modeColor: mode === "recording" ? urgent
     : (mode === "countdown" ? Commons.Color.accent : (mode === "paused" ? dim : foreground))
-  readonly property string clockText: Model.clock(recordedMs)
+  // The clock in the language's digits, like every other number the panel shows.
+  readonly property string clockText: localDigits(Model.clock(recordedMs))
   // The audio a recording takes, or the start options would take: both, desktop, microphone or none.
   readonly property string audioKey: audioKeyOf(recording ? status.desktopAudio : options.desktopAudio,
     recording ? status.microphone : options.microphone)
@@ -86,6 +87,12 @@ Panel {
     if (!(bytes > 0)) return strings.t("none")
     var parts = Model.sizeParts(bytes)
     return strings.t("size").arg(Commons.I18n.formatNumber(parts.value, parts.decimals)).arg(parts.unit)
+  }
+
+  // Each figure of a formatted text (a clock) through I18n.formatNumber, so
+  // Arabic or Persian read their own digits throughout.
+  function localDigits(text) {
+    return String(text).replace(/[0-9]/g, function(digit) { return Commons.I18n.formatNumber(Number(digit)) })
   }
 
   function delayText(seconds) {
@@ -327,7 +334,7 @@ Panel {
       recordedMs: running ? 247000 : 0,
       countdownLeft: countdown,
       busy: false,
-      message: name === "error" ? "Could not start the recording: omarchy-capture-screenrecording exited with 1" : "",
+      message: name === "error" ? strings.t("preview.error") : "",
       messageIsError: name === "error",
       microphoneMuted: false,
       microphoneAvailable: true,
@@ -376,8 +383,10 @@ Panel {
     anchors.fill: parent
     bar: root.bar
     text: root.glyph
-    // On a vertical bar the glyph alone. The bar font is monospaced, so the
-    // clock keeps its width as the digits change.
+    // On a vertical bar the glyph alone. The bar always draws in Omarchy's
+    // monospace font (Style.font.family, the `monospace` alias), whose figures
+    // are all one width, so the clock never changes width as its digits tick;
+    // it widens only when it gains a place, at 10:00 and 1:00:00.
     labelText: root.barVertical ? ""
       : (root.mode === "countdown" ? Commons.I18n.formatNumber(root.countdownLeft) : (root.recording ? root.clockText : ""))
     tooltipText: root.tooltip()
@@ -590,6 +599,8 @@ Panel {
               detail: strings.t("webcam.detail")
               decreaseTooltip: strings.t("webcam.smaller")
               increaseTooltip: strings.t("webcam.larger")
+              // Enter, like l, makes the overlay larger.
+              onActivated: root.resizeWebcam(1)
               enabled: root.controlsEnabled
               onAdjust: function(direction) { root.resizeWebcam(direction) }
             }

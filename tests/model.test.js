@@ -264,7 +264,8 @@ test("stateReport", () => {
 
 test("action outcomes", () => {
   assert.deepStrictEqual([0, 3, 1, 2, -1, -2].map(Model.pauseOutcome), ["toggled", "cannotPause", "gone", "failed", "failed", "failed"])
-  assert.deepStrictEqual([0, 4, 1, 2, -2].map(Model.discardOutcome), ["discarded", "trashFailed", "gone", "failed", "failed"])
+  assert.deepStrictEqual([0, 4, 1, 5, 6, 2, 3, -1, -2].map(Model.discardOutcome),
+    ["discarded", "trashFailed", "gone", "refused", "omarchyBusy", "failed", "failed", "failed", "failed"])
   assert.deepStrictEqual(["smaller", "larger", "huge", null].map(Model.webcamStep), ["smaller", "larger", "", ""])
 })
 
@@ -290,4 +291,56 @@ test("open panel count", () => {
   panels = Model.withoutPanel(panels, "b")
   assert.deepStrictEqual(plain(panels), { a: true, 3: false })
   assert.strictEqual(Model.openPanelCount(Model.withoutPanel(panels, "missing")), 1)
+})
+
+test("every failed outcome has a message with English text", () => {
+  const outcomes = ["cannotPause", "gone", "trashFailed", "refused", "omarchyBusy", "failed", "toggled", "anything"]
+  assert.deepStrictEqual(outcomes.map(Model.outcomeMessage), ["service.cannotPause", "service.recordingGone", "service.trashFailed",
+    "service.discardRefused", "service.omarchyBusy", "service.actionFailed", "service.actionFailed", "service.actionFailed"])
+  for (const key of Object.keys(Model.MESSAGES)) {
+    assert.match(key, /^service\.[A-Za-z]+$/)
+    assert.ok(Model.messageFallback(key).length > 0, key)
+  }
+  for (const outcome of outcomes) assert.ok(Model.messageFallback(Model.outcomeMessage(outcome)).length > 0, outcome)
+  for (const key of ["service.alreadyRecording", "service.discarded", "service.statusFailed", "service.startDropped"])
+    assert.ok(Model.messageFallback(key).length > 0, key)
+  assert.strictEqual(Model.messageFallback("service.nope"), "")
+  assert.strictEqual(Model.messageFallback("toString"), "", "no prototype keys")
+  assert.strictEqual(Model.messageFallback(undefined), "")
+})
+
+test("fillMessage", () => {
+  assert.strictEqual(Model.fillMessage("Saved %1 in %2", ["a.mp4", "/v"]), "Saved a.mp4 in /v")
+  assert.strictEqual(Model.fillMessage("%1 and %2", ["%2", "x"]), "%2 and x", "arguments are not re-expanded")
+  assert.strictEqual(Model.fillMessage("%1 %3", ["a"]), "a %3")
+  assert.strictEqual(Model.fillMessage("plain", null), "plain")
+  assert.strictEqual(Model.fillMessage(undefined, []), "")
+  assert.strictEqual(Model.fillMessage("<b>%1</b>", ["<i>x</i>"]), "<b><i>x</i></b>", "text passes as it is; the panel shows it as plain text")
+})
+
+test("launch options leave the webcam out when none is present", () => {
+  const options = { desktopAudio: true, microphone: true, webcam: true, countdown: 5 }
+  assert.deepStrictEqual(plain(Model.launchOptions(options, true)), options)
+  assert.deepStrictEqual(plain(Model.launchOptions(options, false)), { ...options, webcam: false })
+  assert.strictEqual(Model.launchOptions(options, "yes").webcam, false)
+  assert.deepStrictEqual(plain(Model.startCommand(Model.launchOptions(options, false), false)),
+    ["omarchy-capture-screenrecording", "--with-desktop-audio", "--with-microphone-audio"])
+  assert.strictEqual(options.webcam, true, "the saved options are not changed")
+})
+
+test("markup-shaped file names pass through as text", () => {
+  // A file name holds no "/", so its markup has no closing tags.
+  const file = "/home/user/Videos/<img src=x onerror=alert(1)>screenrecording-<b>a<br>.mp4"
+  const last = "/home/user/Videos/screenrecording-&lt;i&gt;&amp;.mp4"
+  const status = parse({ ...recording, file, last, outputDir: "/home/user/<a href='x'>Videos</a>" })
+  assert.deepStrictEqual([status.recording, status.file, status.last, status.outputDir],
+    [true, file, last, "/home/user/<a href='x'>Videos</a>"])
+  assert.strictEqual(Model.fileName(status.file), "<img src=x onerror=alert(1)>screenrecording-<b>a<br>.mp4")
+  assert.strictEqual(Model.fileName(status.last), "screenrecording-&lt;i&gt;&amp;.mp4")
+  assert.strictEqual(Model.isOmarchyRecording(status.file), false)
+  assert.strictEqual(Model.isOmarchyRecording("/v/screenrecording-<b>a<br>.mp4"), true)
+  assert.strictEqual(Model.fileName("/v/<script>\u0000.mp4"), "", "a NUL byte empties the name")
+  const report = Model.stateReport(status, null, 0, 1000, null)
+  assert.strictEqual(report.file, file)
+  assert.strictEqual(JSON.parse(JSON.stringify(report)).file, file)
 })

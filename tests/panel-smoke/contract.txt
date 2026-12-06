@@ -1,0 +1,30 @@
+# The service members Panel.qml may use: the "Service contract" in SPEC.md.
+# panel.smoke.sh checks each one against Service.qml, and its stub service
+# exposes exactly these, so Panel.qml reading anything else fails the test.
+property status
+property options
+property pause
+property mode
+property recordedMs
+property countdownLeft
+property busy
+property message
+property messageIsError
+property microphoneMuted
+property microphoneAvailable
+property hasWebcam
+property openPanels
+function reportPanel
+function forgetPanel
+function refresh
+function start
+function cancelCountdown
+function stop
+function togglePause
+function discard
+function setOption
+function cycleCountdown
+function toggleMicrophoneMute
+function resizeWebcam
+function openFolder
+function openLast

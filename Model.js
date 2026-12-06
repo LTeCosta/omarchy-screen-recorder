@@ -169,12 +169,65 @@ function pauseOutcome(exitCode) {
   return "failed"
 }
 
-// What a `screen-recorder-ctl discard` exit code means.
+// What a `screen-recorder-ctl discard` exit code means. Only "discarded" and
+// "trashFailed" end the recording; after any other the recorder runs on as it
+// was, paused or not.
 function discardOutcome(exitCode) {
   if (exitCode === 0) return "discarded"
   if (exitCode === 4) return "trashFailed"
   if (exitCode === 1) return "gone"
+  if (exitCode === 5) return "refused"
+  if (exitCode === 6) return "omarchyBusy"
   return "failed"
+}
+
+// The service's notices: message key and its English text, used when the
+// catalog lacks the key.
+var MESSAGES = {
+  "service.alreadyRecording": "A recording is already running",
+  "service.cannotPause": "wf-recorder cannot pause a recording",
+  "service.recordingGone": "The recording has already ended",
+  "service.trashFailed": "The recording ended, but it could not be moved to the Trash",
+  "service.actionFailed": "The recorder did not respond",
+  "service.discarded": "Recording discarded; moved to the Trash",
+  "service.discardRefused": "Not discarded: the recording's file is not one Omarchy named",
+  "service.omarchyBusy": "Omarchy is busy starting or stopping a recording; try again",
+  "service.statusFailed": "Could not read the recording status; try again",
+  "service.startDropped": "The recording did not start because another action was still running"
+}
+
+function messageFallback(key) {
+  return Object.prototype.hasOwnProperty.call(MESSAGES, key) ? MESSAGES[key] : ""
+}
+
+// The notice for a failed pause or discard outcome.
+function outcomeMessage(outcome) {
+  var keys = {
+    cannotPause: "service.cannotPause",
+    gone: "service.recordingGone",
+    trashFailed: "service.trashFailed",
+    refused: "service.discardRefused",
+    omarchyBusy: "service.omarchyBusy"
+  }
+  return Object.prototype.hasOwnProperty.call(keys, outcome) ? keys[outcome] : "service.actionFailed"
+}
+
+// `template` with %1, %2, ... replaced by `args`, in one pass, so an argument
+// that itself holds "%2" is left as it is.
+function fillMessage(template, args) {
+  var list = Array.isArray(args) ? args : []
+  return String(template || "").replace(/%([1-9])/g, function(match, digit) {
+    var index = Number(digit) - 1
+    return index < list.length ? String(list[index]) : match
+  })
+}
+
+// What a start launches with: the webcam only while one is present, so an
+// option saved before the camera went away does not make every start fail.
+function launchOptions(options, hasWebcam) {
+  var opts = normalizeOptions(options)
+  opts.webcam = opts.webcam && hasWebcam === true
+  return opts
 }
 
 function webcamStep(step) {

@@ -1,0 +1,202 @@
+# Screen Recorder
+
+An [Omarchy](https://omarchy.org) bar widget and plugin service that follow and control the screen recording Omarchy creates through `omarchy-capture-screenrecording` (`gpu-screen-recorder`, with `wf-recorder` fallback).
+
+- Live recording timer in the bar that excludes time spent paused and survives shell reloads.
+- Pause and resume for `gpu-screen-recorder` (`SIGUSR2`; `wf-recorder` does not support pausing).
+- Stop and save through `omarchy-capture-screenrecording --stop-recording`, which finalizes the file and shows Omarchy's saved notice.
+- Discard with two-step confirmation: ends the recording without saving and moves the unfinished file to the Trash.
+- Start a region or full-screen recording with saved desktop audio, microphone, webcam overlay, and countdown (`Off`, `3 s`, `5 s`, `10 s`) options.
+- Live recording metrics (recorded time, file size, data rate per minute, free space), current filename and folder button, PipeWire microphone mute toggle, webcam overlay resize, and quick access to the newest saved recording while idle.
+
+## Requirements
+
+- Omarchy with `omarchy-capture-screenrecording` (plus `omarchy-hw-webcam`, `omarchy-capture-webcam-resize`, `omarchy-notification-send`, `omaview`, and `uwsm-app` with `xdg-open` for webcam detection and resizing, notifications, playback, and opening the recordings folder).
+- `gpu-screen-recorder` for pause and resume (`wf-recorder` works for status, starting, stopping, and discarding, but cannot pause).
+- `jq` (JSON output in `screen-recorder-ctl`).
+- `gio` (GLib, used by discard to move unfinished recordings to the Trash).
+- PipeWire (for toggling microphone mute while recording).
+
+## Install
+
+```bash
+omarchy plugin add https://github.com/LTeCosta/omarchy-screen-recorder.git
+omarchy plugin enable io.github.ltecosta.screen-recorder
+```
+
+Place the widget on the bar if it is not already placed (its default section is `right`), or move it to another section:
+
+```bash
+omarchy bar put io.github.ltecosta.screen-recorder
+omarchy bar move io.github.ltecosta.screen-recorder --section right
+```
+
+Update the plugin with `omarchy plugin update io.github.ltecosta.screen-recorder`. To remove it, run `omarchy plugin disable io.github.ltecosta.screen-recorder` and `omarchy plugin remove io.github.ltecosta.screen-recorder`.
+
+## Bar widget
+
+The plugin's service (`Service.qml`) runs once for every monitor's bar. Each monitor's widget (`Panel.qml`) binds to it through `bar.shell.serviceFor()` under the built-in bar, or through `ServiceLink.js` under a replacement bar whose shell does not hand out plugin services. Until a service is reachable, the panel displays a neutral **Waiting for the service** state with controls disabled, and bar actions fall back to the service's IPC target.
+
+| Mode | Bar appearance |
+|---|---|
+| Idle | Record-circle icon in the bar foreground color. Hidden completely when `showWhenIdle` is `false` (unless the panel is open). |
+| Countdown | Timer icon and remaining seconds in the accent color. |
+| Recording | Record icon and live clock (`M:SS`, or `H:MM:SS` from an hour on, excluding paused time) in the bar urgent color. |
+| Paused | Pause icon and frozen clock, dimmed. |
+
+On a vertical bar, only the icon is shown. The tooltip describes the current state and each mouse click:
+
+| Click | Idle | Countdown | Recording / Paused |
+|---|---|---|---|
+| Left | Toggle the panel | Toggle the panel | Toggle the panel |
+| Middle | — | — | Pause or resume (`gpu-screen-recorder` only) |
+| Right | Start a region recording | Cancel the countdown | Stop and save |
+
+## Panel
+
+Click the bar icon to open the keyboard panel. The hero shows the state icon, **Screen Recorder**, and a status subtitle (**READY**, **STARTING IN `<N>` S**, **RECORDING · `<audio>`**, **PAUSED**, or **WAITING FOR THE SERVICE**). Transient notices and errors appear below the hero and clear automatically after 6 s.
+
+### Idle
+
+- **Summary tiles**: **LAST** (size of the newest saved recording, or `—`), **FREE** (free space in the output directory), **AUDIO** (`Both`, `Desktop`, `Mic`, or `None`), and **DELAY** (`Off`, `3 s`, `5 s`, or `10 s`).
+- **START OPTIONS** (saved): switches for **Desktop audio** (on by default), **Microphone**, and **Webcam** (shown when `omarchy-hw-webcam` detects a camera), plus the **Countdown** stepper (`Off`, `3 s`, `5 s`, `10 s`).
+- **LAST RECORDING**: shows the newest saved `screenrecording-*.mp4` in the output directory (excluding `*-processed.mp4`), with buttons to play it (`omaview open`) and open the folder (`xdg-open`).
+- **Footer**: **Region** and **Full screen**. Starting a recording closes the panel first so it neither covers the region picker nor appears in the recording.
+
+### Countdown
+
+- Displays the remaining seconds in large type and a **Cancel** footer button.
+
+### Recording and paused
+
+- **Summary tiles**: **TIME** (urgent color while recording; excludes paused time), **SIZE** (file size in decimal units), **PER MIN** (bytes per minute once at least 5 s have been recorded), and **FREE** (free space in the output directory).
+- **FILE** (header metadata names the active backend, `gpu-screen-recorder` or `wf-recorder`): current filename and open-folder button.
+- **AUDIO** (shown when the recording takes the microphone): **Microphone** switch toggling mute on the default PipeWire source (virtual sources without `PwNode.audio` mute through `wpctl` via `UntypedInput`).
+- **WEBCAM** (shown while `WebcamOverlay` is running): **Overlay size** stepper calling `omarchy-capture-webcam-resize smaller|larger`.
+- **Footer**: **Pause** / **Resume** (dimmed and disabled with a tooltip under `wf-recorder`), **Stop & save**, and **Discard**. Discard asks twice: the first press turns the button into **Confirm discard** in urgent color for 4 s.
+
+### Keyboard
+
+| Key | Action |
+|---|---|
+| `j` / `k`, `Down` / `Up` | Move the cursor between rows and footer buttons |
+| `h` / `l`, `Left` / `Right` | Turn a focused switch off (`h`) or on (`l`); step **Countdown** or resize **Overlay size** |
+| `Enter` / `Space` | Activate the focused row or button (toggles a switch, cycles **Countdown**, plays the last recording or opens its folder, or presses a footer button) |
+| `Tab` / `Shift+Tab` | Switch to the next or previous bar panel |
+| `Escape` | Close the panel |
+| `r` / `f` / `o` (idle) | Record a **Region** / **Full screen** / play the last recording (or open the folder when none exists) |
+| `p` / `s` / `d` / `o` / `m` (recording) | **Pause** or **Resume** / **Stop & save** / **Discard** (and confirm) / open the recordings folder / mute or unmute the microphone (when recording microphone audio) |
+| `c` (countdown) | **Cancel** the countdown |
+
+## Settings
+
+Configure bar widget settings with `omarchy bar set` or in `~/.config/omarchy/shell.json`:
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `showWhenIdle` | boolean | `true` | Keep the bar icon visible while idle. When `false`, the widget appears only during a countdown, a recording, or while its panel is open. |
+
+```bash
+omarchy bar set io.github.ltecosta.screen-recorder showWhenIdle false --json
+omarchy bar get io.github.ltecosta.screen-recorder showWhenIdle
+```
+
+## IPC and key bindings
+
+`Service.qml` registers the IPC target `io.github.ltecosta.screen-recorder` 150 ms after startup:
+
+```bash
+omarchy-shell io.github.ltecosta.screen-recorder start            # region recording (honors saved options and countdown)
+omarchy-shell io.github.ltecosta.screen-recorder startFullscreen  # full-screen recording
+omarchy-shell io.github.ltecosta.screen-recorder stop             # stop and save, or cancel an active countdown/start
+omarchy-shell io.github.ltecosta.screen-recorder togglePause      # pause or resume (gpu-screen-recorder only)
+omarchy-shell io.github.ltecosta.screen-recorder pause            # pause only when currently recording
+omarchy-shell io.github.ltecosta.screen-recorder resume           # resume only when currently paused
+omarchy-shell io.github.ltecosta.screen-recorder discard          # end without saving and move to the Trash
+omarchy-shell io.github.ltecosta.screen-recorder cancel           # cancel an active countdown
+omarchy-shell io.github.ltecosta.screen-recorder toggle           # open, close, or toggle the panel on the focused monitor
+omarchy-shell io.github.ltecosta.screen-recorder refresh          # run screen-recorder-ctl status immediately
+omarchy-shell io.github.ltecosta.screen-recorder state            # print a JSON summary
+```
+
+`open`, `close`, and `toggle` route through `omarchy-shell shell summon|hide|toggle io.github.ltecosta.screen-recorder` so they act on the focused monitor.
+
+Example `state` output:
+
+```json
+{"mode":"recording","recording":true,"paused":false,"countdown":0,"seconds":125,"file":"/home/user/Videos/screenrecording-2026-12-06_13-41-02.mp4","bytes":42100000,"backend":"gpu-screen-recorder","options":{"desktopAudio":true,"microphone":false,"webcam":false,"countdown":0}}
+```
+
+Suggested key bindings in `~/.config/hypr/bindings.lua` (or `~/.config/hypr/hyprland.lua`):
+
+```lua
+o.bind("SUPER + ALT + R", "Screen recorder panel", { panel = "io.github.ltecosta.screen-recorder" })
+o.bind("SUPER + SHIFT + ALT + P", "Pause or resume recording", "omarchy-shell io.github.ltecosta.screen-recorder togglePause")
+```
+
+## State and runtime files
+
+The plugin stores its own state in:
+
+```text
+${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/io.github.ltecosta.screen-recorder/state.json
+```
+
+A relative `XDG_STATE_HOME` is ignored and falls back to `$HOME/.local/state`. The state directory is created with mode `0700` (and tightened to `0700` if it already exists), and `state.json` is written atomically. It holds the saved start options (`desktopAudio`, `microphone`, `webcam`, `countdown`) and the current recording's pause bookkeeping (`key` as `<pid>:<startTicks>`, `paused`, `pausedSince`, `pausedMs`) so a shell reload preserves both options and recorded duration. Pause bookkeeping belonging to any other recording key is dropped automatically.
+
+Omarchy's own runtime files in `$XDG_RUNTIME_DIR` are read-only to the plugin and never written by it:
+
+- `omarchy-screenrecord-pid`: read every 2 s with a `FileView` so idle mode spawns no processes. `screen-recorder-ctl status` runs when this file changes, on actions, when the first panel opens, every 5 s while recording, every 2 s while recording with a panel open, and every 1 s while stopping.
+- `omarchy-screenrecord-filename`: fallback output path when the recorder's command line does not carry `-o`/`-f` and its PID matches `omarchy-screenrecord-pid`.
+- `omarchy-screenrecord-starting`: watched after `start()` so a second start cannot toggle off an open region picker.
+- `omarchy-screenrecord.lock`: opened read-only with `flock` while discarding.
+
+The recordings directory is resolved the same way as `omarchy-capture-screenrecording`: `OMARCHY_SCREENRECORD_DIR`, else `XDG_VIDEOS_DIR` parsed (not sourced) from `~/.config/user-dirs.dirs`, else `XDG_VIDEOS_DIR` from the environment, else `~/Videos`.
+
+## Discard and `screen-recorder-ctl`
+
+Discarding ends an active recording without saving and moves the unfinished file to the Trash via `gio trash`, then shows a desktop notification ("Recording discarded; moved to the Trash") without naming the file. It enforces these safety limits:
+
+- **Process identity**: every `pause` and `discard` call takes both `<pid>` and `<start-ticks>` (field 22 of `/proc/<pid>/stat`) and checks that the process is owned by the calling user and confirmed as `gpu-screen-recorder` or `wf-recorder` via both `/proc/<pid>/comm` and `/proc/<pid>/exe`. A reused PID is never signalled.
+- **Omarchy filename guard**: `discard` refuses (exit `5`) without signalling anything unless the recording's file path is known and its filename matches `screenrecording-*.mp4`.
+- **Lock coordination**: if `$XDG_RUNTIME_DIR/omarchy-screenrecord.lock` exists, `discard` takes a read-only `flock` for up to 3 s and re-checks `<pid>` and `<start-ticks>` after acquiring it. If Omarchy is busy starting or stopping for more than 3 s, `discard` leaves the recording untouched and exits `1`.
+- **Clean shutdown and fallback**: `discard` sends `SIGINT`, waits up to 5 s, and sends `SIGKILL` only if `<pid>` and `<start-ticks>` still match the same recorder. It then runs `omarchy-capture-screenrecording --stop-recording` only when `omarchy-screenrecord-pid` named that PID (avoiding stopping any other recorder), closes any `WebcamOverlay` owned by the user, and refreshes `omarchy.indicators`.
+- **Trash handling**: only a regular file (never a symlink) is passed to `gio trash`. If `gio trash` fails, the file stays in place and `discard` exits `4`.
+
+### Helper CLI
+
+`screen-recorder-ctl` sits at the plugin root and is invoked directly by `Service.qml`:
+
+```bash
+./screen-recorder-ctl status
+./screen-recorder-ctl pause <pid> <start-ticks>
+./screen-recorder-ctl discard <pid> <start-ticks>
+```
+
+`status` prints one JSON object. When idle: `recording` (`false`), `outputDir`, `freeBytes`, `last`, and `lastBytes`. When recording, it adds `pid`, `backend`, `startTicks`, `elapsed` (seconds), `file`, `bytes`, `desktopAudio`, `microphone`, and `webcam` (with `last` excluding the active file).
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Success (`discard` prints the trashed path, or nothing if the file was already gone) |
+| `1` | No such recording (bad arguments or PID/start-ticks no longer match), or Omarchy's lock was held for more than 3 s |
+| `2` | Usage error |
+| `3` | `pause` refused because the recorder is `wf-recorder` |
+| `4` | `discard` ended the recording, but `gio trash` failed (file stays on disk) |
+| `5` | `discard` refused because the file is unknown or not named `screenrecording-*.mp4` (nothing signalled) |
+
+## Development
+
+Run `scripts/check` from the repository root to validate the manifest, JSON files, executable permissions, shell syntax (`bash -n` and `shellcheck` when installed), QML (`qmllint`), and all test suites, or run the suites individually:
+
+```bash
+scripts/check
+node --test tests/*.test.js                  # Model.js and ServiceLink.js
+python3 -B -m unittest discover -s tests     # screen-recorder-ctl against a simulated /proc (SCREEN_RECORDER_PROC_ROOT)
+bash tests/service.smoke.sh                  # Service.qml in a headless Quickshell with fake commands
+```
+
+`tests/service.smoke.sh` skips itself cleanly when `qs` or the Omarchy shell kit is not installed.
+
+## License
+
+MIT

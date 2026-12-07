@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.ltecosta.screen-recorder",
   "name": "Screen Recorder",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "Lucas Costa",
   "license": "MIT",
   "description": "Follow and control Omarchy's screen recording: a live timer in the bar, pause and resume, stop and save, discard, and start with saved audio, webcam and countdown options.",

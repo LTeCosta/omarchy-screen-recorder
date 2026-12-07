@@ -101,6 +101,8 @@ omarchy bar set io.github.ltecosta.screen-recorder showWhenIdle false --json
 omarchy bar get io.github.ltecosta.screen-recorder showWhenIdle
 ```
 
+The widget's `active` property is true during a countdown, a recording or a discard. A host that hides its widgets until hovered can read it to keep the widget showing meanwhile.
+
 ## IPC and key bindings
 
 `Service.qml` registers the IPC target `io.github.ltecosta.screen-recorder` 150 ms after startup and enables it only on the live (newest registered) service instance, so during a plugin reload only the new service answers IPC, counts down, launches, runs actions, or writes `state.json`:

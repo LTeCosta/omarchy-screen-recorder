@@ -53,6 +53,10 @@ Panel {
   readonly property bool messageIsError: !!(service && service.messageIsError)
 
   readonly property bool panelOpen: opened || previewOpen
+  // Active while a countdown, a recording or a discard is under way. A host
+  // that hides its widgets until hovered, such as an indicators group with a
+  // tray section, reads this to keep the widget showing meanwhile.
+  readonly property bool active: mode !== "idle"
   readonly property bool showWhenIdle: setting("showWhenIdle", true) !== false
   readonly property bool barVertical: bar ? bar.vertical === true : false
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground

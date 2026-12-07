@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.0
+
+- Expose an `active` property on the bar widget, true during a countdown, a recording or a discard, so a host that hides its widgets until hovered can keep the widget showing meanwhile.
+
 ## 1.0.0
 
 - Bar widget (`Panel.qml`, `BarClockButton.qml`) drawing the optically sized glyph before the live recording clock (in the active language's digits, excluding paused time) or countdown seconds on horizontal bars, plus paused and idle icon states, left/middle/right click controls, vertical-bar icon-only mode, and the `showWhenIdle` setting.
